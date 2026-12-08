@@ -10,7 +10,7 @@ cargo build --locked -p astra-runtime --bin astra-ple --no-default-features --fe
 
 Point `PLE_REPO` and `ASTRA_REPO` at the absolute paths of the official PLE checkout and Astra worktree. Set `MODEL_BASE_URL`, `MODEL_NAME`, and `MODEL_API_KEY` in the launch environment. The base URL includes the provider's API prefix, typically `/v1`. A local server that accepts any client key can use a dummy value.
 
-The offline smoke exercises the real loop and the official relay against a scripted model. It checks both a tool round-trip and cancellation with an outstanding tool request.
+The offline smoke exercises the real loop and the official relay against a scripted model. It covers the evaluator's deadline and cancellation and a task whose tool use continues past 40 rounds.
 
 ```sh
 cd "$PLE_REPO"
@@ -23,7 +23,6 @@ cd "$PLE_REPO"
 uv run --with websockets env \
   PYTHONPATH="$PLE_REPO/sample_submissions" \
   ASTRA_PLE_BIN="$ASTRA_REPO/target/debug/astra-ple" \
-  ASTRA_PLE_MAX_SECONDS=600 \
   python "$ASTRA_REPO/scripts/ple/serve.py"
 ```
 
@@ -37,8 +36,10 @@ uv run python eval/run.py --url ws://127.0.0.1:8765 --name astra-ple \
 
 Read `results.json`, the task deliverables, and the verifier result in the run directory. The runner's `--url` mode is useful for local debugging. A competition bundle still needs to pass the Kit with an eligible model and a reproducible container build.
 
+The official bridge enforces the time remaining in `limits.agent_timeout_sec` and processes evaluator cancellation. The public tasks ordinarily allow six hours per task. Astra uses its renewable runtime turn slices with an unset hard round limit. The configured model and gateway supply their own output limits.
+
 ## Capture a local trace
 
-Set `ASTRA_PLE_TRACE_DIR` in the launch environment to keep one private JSONL file per task outside the repository. The trace contains each submitted model payload, each available model response with usage and finish reason, Astra phase receipts, tool calls and the exact tool results returned by the PLE relay. The sequence number and elapsed milliseconds describe the execution order. A missing response after a recorded cancellation means no complete API response arrived. Tool results preserve the PLE truncation flags.
+For public dev-set debugging, set `ASTRA_PLE_TRACE_DIR` in the launch environment to keep one private JSONL file per task outside the repository. Leave it unset for the competition test set. The trace contains each submitted model payload, each available model response with usage and finish reason, Astra phase receipts, tool calls and the exact tool results returned by the PLE relay. The sequence number and elapsed milliseconds describe the execution order. A missing response after a recorded cancellation means no complete API response arrived. Tool results preserve the PLE truncation flags.
 
 Trace capture omits transport headers and redacts the configured API key and relay credentials. The trace retains task data and model output and belongs with local evaluation artifacts.

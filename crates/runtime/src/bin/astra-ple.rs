@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::num::NonZeroUsize;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +22,7 @@ use astra_runtime_env::{
     WorkspaceBinding,
 };
 use astra_thin_client::ThinClient;
-use astra_turn_core::chat_turn_heuristics::AgenticTurnBudget;
+use astra_turn_core::chat_turn_heuristics::TaskExecutionProfile;
 use astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum;
 use astra_turn_core::headless_tool_body_preview::HeadlessStderrStyle;
 use astra_turn_core::sse_stream_host::EdgeToolExecResult;
@@ -41,7 +40,7 @@ struct Task {
     instruction: String,
     workdir: String,
     session: String,
-    budget_sec: u64,
+    budget_sec: Option<f64>,
 }
 
 struct Trace {
@@ -238,7 +237,7 @@ impl PleHost {
     ) -> Result<HostTurnResult, ClassifiedError> {
         let mut body = json!({
             "model": self.model, "messages": messages, "stream": false,
-            "temperature": 0, "max_tokens": 4096
+            "temperature": 0
         });
         if !text_only {
             body["tools"] = json!([{
@@ -448,12 +447,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cancellation = CancellationToken::new();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let cancel_on_signal = cancellation.clone();
-    let deadline = Duration::from_secs(task.budget_sec);
-    let deadline_watcher = tokio::spawn(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = tokio::time::sleep(deadline) => {}
-        }
+    // The official task bridge enforces the evaluator deadline and stops the
+    // process group. Use its signal to cancel in-flight inference immediately.
+    let signal_watcher = tokio::spawn(async move {
+        terminate.recv().await;
         cancel_on_signal.cancel();
     });
     let mut host = PleHost {
@@ -463,7 +460,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         relay_exec,
         inference: Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(240))
             .build()?,
         relay: Client::builder()
             .no_proxy()
@@ -479,7 +475,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut state = AgenticLoopState::fresh(
         StepRecorder::new("ple", &task.session, &task.session),
-        AgenticTurnBudget::new(40, NonZeroUsize::new(40)),
+        TaskExecutionProfile::default().agentic_turn_budget,
         Default::default(),
         Some(&model),
         InferencePurpose::PrimaryAgent,
@@ -505,30 +501,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         json!({"role": "user", "content": task.instruction}),
     ];
     let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
-    deadline_watcher.abort();
+    signal_watcher.abort();
+    let status = match &outcome {
+        Ok(AgenticLoopOutcome::Completed) => "completed".into(),
+        Ok(AgenticLoopOutcome::Cancelled) => "cancelled".into(),
+        Ok(AgenticLoopOutcome::Delegated) => "delegated".into(),
+        Ok(AgenticLoopOutcome::ControlRejected(_)) => "control_rejected".into(),
+        Ok(AgenticLoopOutcome::Error(_)) => "error".into(),
+        Ok(AgenticLoopOutcome::Waiting(_)) => "waiting".into(),
+        Err(error) if error.kind == ErrorKind::Cancelled => "cancelled".into(),
+        Err(error) => format!("error:{:?}", error.kind),
+    };
     host.trace.record("task_finished", || {
-        let status = match &outcome {
-            Ok(AgenticLoopOutcome::Completed) => "completed".into(),
-            Ok(AgenticLoopOutcome::Cancelled) => "cancelled".into(),
-            Ok(AgenticLoopOutcome::Delegated) => "delegated".into(),
-            Ok(AgenticLoopOutcome::ControlRejected(_)) => "control_rejected".into(),
-            Ok(AgenticLoopOutcome::Error(_)) => "error".into(),
-            Ok(AgenticLoopOutcome::Waiting(_)) => "waiting".into(),
-            Err(error) => format!("error:{:?}", error.kind),
-        };
         json!({"status": status, "final_text": state.final_text, "model_attempts": host.model_attempts})
     });
     if host.trace.failed {
         return Err("Astra PLE trace write failed".into());
     }
+    if status == "cancelled" {
+        emit(
+            &json!({"type": "final", "text": "Stopped at the time limit. Grade any completed task deliverables."}),
+        )?;
+        return Ok(());
+    }
     match outcome {
         Ok(AgenticLoopOutcome::Completed) if !state.final_text.trim().is_empty() => {
             emit(&json!({"type": "final", "text": state.final_text}))?;
-        }
-        Ok(AgenticLoopOutcome::Cancelled) => {
-            emit(
-                &json!({"type": "final", "text": "Stopped at the time limit. Grade any completed task deliverables."}),
-            )?;
         }
         Ok(_) => return Err("Astra did not produce a final response".into()),
         Err(error) => return Err(format!("Astra loop failed ({:?})", error.kind).into()),

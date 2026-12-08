@@ -1,7 +1,6 @@
 """Run the Astra PLE host using the official taskbridge for a single task."""
 
 import json
-import math
 import os
 from pathlib import Path
 import secrets
@@ -13,16 +12,12 @@ import taskbridge
 async def solve(session):
     model = os.environ["MODEL_NAME"]
     binary = Path(os.environ["ASTRA_PLE_BIN"]).resolve(strict=True)
-    configured_limit = int(os.environ.get("ASTRA_PLE_MAX_SECONDS", "21600"))
     async with taskbridge.Relay(session) as relay:
-        time_left = session.time_left()
-        if time_left is not None:
-            configured_limit = min(configured_limit, math.floor(time_left - 5))
         task = {
             "instruction": session.instruction,
             "workdir": session.workdir,
             "session": session.task["session"],
-            "budget_sec": max(1, configured_limit),
+            "budget_sec": session.time_left(),
         }
 
         async def on_line(line):
@@ -61,7 +56,7 @@ async def solve(session):
                 cwd=scratch,
                 stdin=json.dumps(task).encode(),
                 on_line=on_line,
-                stop_before_sec=1,
+                stop_before_sec=0,
             )
     if session.final_message:
         return session.final_message
