@@ -1,8 +1,10 @@
 //! PLE execution host for Astra's shared agentic loop.
 
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +13,7 @@ use astra_pipeline::step_recorder::StepRecorder;
 use astra_runtime::turn::agentic_loop::finalization::run_agentic_loop_with_host;
 use astra_runtime::turn::agentic_loop::host::{
     AdmittedToolCallOutcome, AgenticLoopHost, AgenticLoopOutcome, AgenticLoopState, HostTurnResult,
+    TurnPhaseReceipt,
 };
 use astra_runtime_env::{
     ApprovalPolicy, CredentialPolicy, ExecutorBinding, FilesystemPolicy, IsolationIntent,
@@ -41,6 +44,63 @@ struct Task {
     budget_sec: u64,
 }
 
+struct Trace {
+    file: Option<File>,
+    started: Instant,
+    sequence: u64,
+    redactions: Vec<String>,
+    failed: bool,
+}
+
+impl Trace {
+    fn open(redactions: Vec<String>) -> io::Result<Self> {
+        let file = std::env::var_os("ASTRA_PLE_TRACE_FILE")
+            .map(|path| {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+            })
+            .transpose()?;
+        Ok(Self {
+            file,
+            started: Instant::now(),
+            sequence: 0,
+            redactions,
+            failed: false,
+        })
+    }
+
+    fn record(&mut self, kind: &str, data: impl FnOnce() -> Value) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if self.failed {
+            return;
+        }
+        self.sequence += 1;
+        let mut line = json!({
+            "seq": self.sequence,
+            "elapsed_ms": self.started.elapsed().as_millis(),
+            "event": kind,
+            "data": data(),
+        })
+        .to_string();
+        for value in &self.redactions {
+            if !value.is_empty() {
+                let encoded = Value::String(value.clone()).to_string();
+                line = line.replace(&encoded[1..encoded.len() - 1], "[redacted]");
+            }
+        }
+        line.push('\n');
+        self.failed = file.write_all(line.as_bytes()).is_err();
+        if self.failed {
+            eprintln!("Astra PLE trace write failed");
+        }
+    }
+}
+
 struct PleHost {
     model: String,
     api_key: String,
@@ -51,6 +111,8 @@ struct PleHost {
     tool_names: HashSet<String>,
     tool_result_fields: Map<String, Value>,
     cancellation: CancellationToken,
+    trace: Trace,
+    model_attempts: u64,
 }
 
 #[async_trait]
@@ -59,19 +121,35 @@ impl AgenticLoopHost for PleHost {
         &mut self,
         state: &mut AgenticLoopState,
     ) -> Result<HostTurnResult, ClassifiedError> {
-        let inference = self.complete(&state.messages, state.hooks.completion_settlement.text_only);
-        tokio::select! {
+        self.model_attempts += 1;
+        let attempt = self.model_attempts;
+        let round = state.current_round_index;
+        let cancellation = self.cancellation.clone();
+        let inference = self.complete(
+            &state.messages,
+            state.hooks.completion_settlement.text_only,
+            round,
+            attempt,
+        );
+        let result = tokio::select! {
             biased;
-            _ = self.cancellation.cancelled() => {
+            _ = cancellation.cancelled() => {
                 Err(ClassifiedError::new(ErrorKind::Cancelled, "PLE run cancelled"))
             }
             result = inference => result,
+        };
+        if let Err(error) = &result {
+            self.trace.record(
+                "model_error",
+                || json!({"round": round, "attempt": attempt, "kind": format!("{:?}", error.kind)}),
+            );
         }
+        result
     }
 
     async fn handle_admitted_tool_calls(
         &mut self,
-        _state: &AgenticLoopState,
+        state: &AgenticLoopState,
         tool_calls: &[Value],
     ) -> AdmittedToolCallOutcome {
         let mut results = Vec::new();
@@ -88,11 +166,27 @@ impl AgenticLoopHost for PleHost {
                 .and_then(|args| serde_json::from_str(args).ok())
                 .unwrap_or(Value::Null);
             let started = Instant::now();
+            let round = state.current_round_index;
+            self.trace.record(
+                "tool_call",
+                || json!({"round": round, "id": id, "tool": tool, "arguments": args}),
+            );
             let reply = tokio::select! {
                 biased;
-                _ = self.cancellation.cancelled() => break,
-                reply = self.execute_tool(tool, &args) => reply,
+                _ = self.cancellation.cancelled() => None,
+                reply = self.execute_tool(tool, &args) => Some(reply),
             };
+            let Some(reply) = reply else {
+                self.trace.record(
+                    "tool_cancelled",
+                    || json!({"round": round, "id": id, "tool": tool}),
+                );
+                break;
+            };
+            let duration_ms = started.elapsed().as_millis() as u64;
+            self.trace.record("tool_result", || {
+                json!({"round": round, "id": id, "tool": tool, "duration_ms": duration_ms, "result": reply})
+            });
             let completed = reply["ok"].as_bool().unwrap_or(true)
                 && reply["exit_code"].as_i64() == Some(0)
                 && reply["timed_out"].as_bool() != Some(true);
@@ -105,10 +199,22 @@ impl AgenticLoopHost for PleHost {
                 output: reply.to_string(),
                 tool_result_fields: Some(self.tool_result_fields.clone()),
                 status: if completed { "completed" } else { "failed" }.into(),
-                duration_ms: started.elapsed().as_millis() as u64,
+                duration_ms,
             });
         }
         results.into()
+    }
+
+    fn on_turn_phase(&mut self, receipt: TurnPhaseReceipt) {
+        self.trace.record("astra_phase", || {
+            json!({
+                "phase": receipt.phase.as_str(),
+                "round": receipt.round_index,
+                "attempt": receipt.attempt_index,
+                "duration_ms": receipt.duration_ms,
+                "outcome": receipt.outcome.as_str()
+            })
+        });
     }
 
     fn emit_headless_line(&mut self, _style: HeadlessStderrStyle, _line: String) {}
@@ -124,9 +230,11 @@ impl AgenticLoopHost for PleHost {
 
 impl PleHost {
     async fn complete(
-        &self,
+        &mut self,
         messages: &[Value],
         text_only: bool,
+        round: u32,
+        attempt: u64,
     ) -> Result<HostTurnResult, ClassifiedError> {
         let mut body = json!({
             "model": self.model, "messages": messages, "stream": false,
@@ -148,6 +256,10 @@ impl PleHost {
             }]);
         }
 
+        self.trace.record(
+            "model_request",
+            || json!({"round": round, "attempt": attempt, "payload": body}),
+        );
         let response = self
             .inference
             .post(&self.completion_url)
@@ -197,6 +309,10 @@ impl PleHost {
         }
         let choice = &body["choices"][0];
         let answer = &choice["message"];
+        self.trace.record("model_response", || {
+            json!({"round": round, "attempt": attempt, "message": answer,
+                   "finish_reason": choice["finish_reason"], "usage": usage})
+        });
         if !answer.is_object() {
             return Err(ClassifiedError::new(
                 ErrorKind::ContractViolation,
@@ -311,12 +427,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_value(RuntimeEnvironmentAdvertisement::new(binding))?,
     )]);
     let model = std::env::var("MODEL_NAME")?;
+    let api_key = std::env::var("MODEL_API_KEY")?;
+    let model_base_url = std::env::var("MODEL_BASE_URL")?;
     let relay = std::env::var("TASK_RELAY_URL")?;
     let relay_url = Url::parse(&relay)?;
     if relay_url.scheme() != "http" || relay_url.host_str() != Some("127.0.0.1") {
         return Err("Task relay must be bound to IPv4 localhost".into());
     }
     let relay_exec = Url::parse(&format!("{}/exec", relay.trim_end_matches('/')))?;
+    let mut trace = Trace::open(vec![
+        api_key.clone(),
+        model_base_url.clone(),
+        relay,
+        relay_url.path().trim_matches('/').to_string(),
+    ])?;
+    trace.record("task_started", || {
+        json!({"session": task.session, "workdir": task.workdir,
+               "instruction": task.instruction, "budget_sec": task.budget_sec})
+    });
     let cancellation = CancellationToken::new();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let cancel_on_signal = cancellation.clone();
@@ -330,11 +458,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     let mut host = PleHost {
         model: model.clone(),
-        api_key: std::env::var("MODEL_API_KEY")?,
-        completion_url: astra_core::model_wire::endpoint_url(
-            &std::env::var("MODEL_BASE_URL")?,
-            "chat/completions",
-        ),
+        api_key,
+        completion_url: astra_core::model_wire::endpoint_url(&model_base_url, "chat/completions"),
         relay_exec,
         inference: Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -348,6 +473,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tool_names,
         tool_result_fields,
         cancellation: cancellation.clone(),
+        trace,
+        model_attempts: 0,
     };
 
     let mut state = AgenticLoopState::fresh(
@@ -379,6 +506,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
     deadline_watcher.abort();
+    host.trace.record("task_finished", || {
+        let status = match &outcome {
+            Ok(AgenticLoopOutcome::Completed) => "completed".into(),
+            Ok(AgenticLoopOutcome::Cancelled) => "cancelled".into(),
+            Ok(AgenticLoopOutcome::Delegated) => "delegated".into(),
+            Ok(AgenticLoopOutcome::ControlRejected(_)) => "control_rejected".into(),
+            Ok(AgenticLoopOutcome::Error(_)) => "error".into(),
+            Ok(AgenticLoopOutcome::Waiting(_)) => "waiting".into(),
+            Err(error) => format!("error:{:?}", error.kind),
+        };
+        json!({"status": status, "final_text": state.final_text, "model_attempts": host.model_attempts})
+    });
+    if host.trace.failed {
+        return Err("Astra PLE trace write failed".into());
+    }
     match outcome {
         Ok(AgenticLoopOutcome::Completed) if !state.final_text.trim().is_empty() => {
             emit(&json!({"type": "final", "text": state.final_text}))?;

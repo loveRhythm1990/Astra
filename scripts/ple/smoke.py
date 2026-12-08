@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 
 import websockets
@@ -28,7 +29,8 @@ class Model(BaseHTTPRequestHandler):
         if tool_messages:
             assert tool_messages[-1]['tool_call_id'] == 'call_smoke'
             assert 'remote-exec-proof' in str(tool_messages[-1]['content']), tool_messages[-1]['content']
-            message = {'role': 'assistant', 'content': 'Tool round-trip confirmed.'}
+            message = {'role': 'assistant', 'content': 'Tool round-trip confirmed.',
+                       'reasoning_content': 'Synthetic trace marker local-only'}
             finish = 'stop'
         else:
             message = {'role': 'assistant', 'tool_calls': [{
@@ -86,7 +88,38 @@ async def exercise(url, cancel=False):
                 print('Passed evaluator cancellation' if cancel else 'Passed Astra model-tool-model round-trip', flush=True)
                 return
 
-def main():
+def check_traces(trace_dir):
+    traces = [p for p in Path(trace_dir).glob('*.jsonl')]
+    assert len(traces) == 2
+    complete = cancelled = False
+    for path in traces:
+        assert path.stat().st_mode & 0o777 == 0o600
+        contents = path.read_text()
+        assert 'local-only' not in contents
+        events = [json.loads(line) for line in contents.splitlines()]
+        assert [e['seq'] for e in events] == list(range(1, len(events) + 1))
+        assert events[0]['event'] == 'task_started'
+        assert events[-1]['event'] == 'task_finished'
+        assert sum(e['event'] == 'tool_call' for e in events) == 1
+        has_tool_output = any(e['event'] == 'tool_result' and
+                              e['data']['result'].get('output') == 'remote-exec-proof'
+                              for e in events)
+        if has_tool_output:
+            assert any(e['event'] == 'model_response' and
+                       e['data']['message'].get('reasoning_content') == 'Synthetic trace marker [redacted]'
+                       for e in events)
+            complete = True
+        else:
+            assert any(e['event'] == 'tool_cancelled' or
+                       (e['event'] == 'tool_result' and
+                        e['data']['result'].get('error') == 'cancelled')
+                       for e in events)
+            cancelled = True
+    assert complete and cancelled
+    print('Passed persisted model output, tool receipts, cancellation and redaction')
+
+
+def main(trace_dir):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -96,7 +129,7 @@ def main():
         env = dict(os.environ, PORT=str(port), MODEL_NAME='smoke',
                    MODEL_API_KEY='local-only', MODEL_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1',
                    ASTRA_PLE_BIN=str(ROOT / 'target/debug/astra-ple'),
-                   ASTRA_PLE_MAX_SECONDS='15')
+                   ASTRA_PLE_MAX_SECONDS='15', ASTRA_PLE_TRACE_DIR=trace_dir)
         with subprocess.Popen([sys.executable, str(ROOT / 'scripts/ple/serve.py')], env=env) as process:
             try:
                 asyncio.run(exercise(f'ws://127.0.0.1:{port}'))
@@ -107,7 +140,9 @@ def main():
                 process.terminate()
                 process.wait(timeout=6)
                 server.shutdown()
+    check_traces(trace_dir)
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory(prefix="astra-ple-smoke-") as trace_dir:
+        main(trace_dir)

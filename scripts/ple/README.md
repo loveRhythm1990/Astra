@@ -36,3 +36,9 @@ uv run python eval/run.py --url ws://127.0.0.1:8765 --name astra-ple \
 ```
 
 Read `results.json`, the task deliverables, and the verifier result in the run directory. The runner's `--url` mode is useful for local debugging. A competition bundle still needs to pass the Kit with an eligible model and a reproducible container build.
+
+## Capture a local trace
+
+Set `ASTRA_PLE_TRACE_DIR` in the launch environment to keep one private JSONL file per task outside the repository. The trace contains each submitted model payload, each available model response with usage and finish reason, Astra phase receipts, tool calls and the exact tool results returned by the PLE relay. The sequence number and elapsed milliseconds describe the execution order. A missing response after a recorded cancellation means no complete API response arrived. Tool results preserve the PLE truncation flags.
+
+Trace capture omits transport headers and redacts the configured API key and relay credentials. The trace retains task data and model output and belongs with local evaluation artifacts.

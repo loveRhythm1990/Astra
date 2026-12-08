@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import tempfile
 
 import taskbridge
@@ -47,6 +48,10 @@ async def solve(session):
             "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         )
         env = {name: os.environ[name] for name in allowed_env if name in os.environ}
+        if trace_dir := os.environ.get("ASTRA_PLE_TRACE_DIR"):
+            trace_root = Path(trace_dir).resolve()
+            trace_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            env["ASTRA_PLE_TRACE_FILE"] = str(trace_root / f"{secrets.token_hex(16)}.jsonl")
         with tempfile.TemporaryDirectory(prefix="astra-ple-") as scratch:
             env["HOME"] = scratch
             result = await taskbridge.run_process(
