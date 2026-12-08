@@ -1,0 +1,38 @@
+# Local PLE trial with Astra
+
+This experimental entry runs the shared Astra agentic loop with a single-task host. It needs no running Astra Server or database. An OpenAI-compatible model sends Bash tool calls. The official PLE task bridge executes them in the Task container, forwards usage to the evaluator, and owns the WebSocket terminal message. The Host binds the PLE container as a temporary workspace with Bash as its only admitted tool. The task binding and receipts go through the shared runtime capability checks.
+
+Build the binary on the developer host.
+
+```sh
+cargo build --locked -p astra-runtime --bin astra-ple --no-default-features --features ple-host
+```
+
+Point `PLE_REPO` and `ASTRA_REPO` at the absolute paths of the official PLE checkout and Astra worktree. Set `MODEL_BASE_URL`, `MODEL_NAME`, and `MODEL_API_KEY` in the launch environment. The base URL includes the provider's API prefix, typically `/v1`. A local server that accepts any client key can use a dummy value.
+
+The offline smoke exercises the real loop and the official relay against a scripted model. It checks both a tool round-trip and cancellation with an outstanding tool request.
+
+```sh
+cd "$PLE_REPO"
+uv run --with websockets env PYTHONPATH="$PLE_REPO/sample_submissions" \
+  python "$ASTRA_REPO/scripts/ple/smoke.py"
+```
+
+```sh
+cd "$PLE_REPO"
+uv run --with websockets env \
+  PYTHONPATH="$PLE_REPO/sample_submissions" \
+  ASTRA_PLE_BIN="$ASTRA_REPO/target/debug/astra-ple" \
+  ASTRA_PLE_MAX_SECONDS=600 \
+  python "$ASTRA_REPO/scripts/ple/serve.py"
+```
+
+Run the official public evaluator against this process in a separate terminal. Install the Harbor version required by the PLE checkout first. Use a `checks` task to run without a judge endpoint. The evaluator uses the checked-out task sources or fetches the dataset after HF login.
+
+```sh
+cd "$PLE_REPO"
+uv run python eval/run.py --url ws://127.0.0.1:8765 --name astra-ple \
+  --tasks wind-diaphragm-shear --trials 1 --no-export
+```
+
+Read `results.json`, the task deliverables, and the verifier result in the run directory. The runner's `--url` mode is useful for local debugging. A competition bundle still needs to pass the Kit with an eligible model and a reproducible container build.
