@@ -12,38 +12,63 @@ the workflow resolves relative artifacts against the project root and passes abs
 container paths for its handoff files.
 
 ```text
-preflight -> source_register (if requested) -> solve -> final files
-                                                         |
+preflight -> survey -> source_register (if requested) -> baseline -> quality -> optimize
+                                                              |
+                                                              v
+                                                       complete final files
+                                                              |
 prepare_checks -> reverse audit + captured check program -> read back + verify
                                                              |
                                                       findings.json -> repair -> same checks
 ```
 
-The contract names the required final files and records requirement IDs, sources,
-hard constraints, and how to check them. The solve phase publishes a first complete
-delivery before the independent check phase. The orchestrator opens the files on
-disk and runs the captured check program against them. It sends failures and unknowns
-back for one targeted repair, then runs the same captured program again. The last
-findings are written to `verification.json` in the task's workflow scratch directory.
-When the task defines a structured Register, preflight records the workbook location and
-task-order scope. An independent source stage derives checkable engineering assertions
-before solve, and the orchestrator captures that manifest. Solve uses shared engineering
-decisions for the narrative and workbook. A reverse audit traces decisions in the first
-delivery back to original evidence and adds any overlooked assertions.
-`register_gate.py` reopens the actual workbook and checks source, revision, locator, scope,
-quantities, units and qualifying text. Separate assertions can share a source clause and
-section. Conflicts, missing original files and unchecked scope stay unverified. Assertions
-name the project-relative source file and evidence, while general code checks can
-independently recompute engineering values and check cross-file consistency.
+The stages implement the full single-task delivery loop:
+
+1. **Preflight** saves an initial contract with exact artifact paths, requirement IDs,
+   sources, hard constraints and checks. When present in the brief, it also records
+   grading, required MCP actions, parser capability gaps, allowed values, tolerances,
+   format rules, exclusions and required narrative points.
+2. **Survey** writes `files-index.json` and `authority.json`. The inventory covers the
+   project corpus; the authority register records current, superseded, cancelled,
+   other-project and reference documents with evidence, conflict resolutions and the
+   governing sources for geometry, dates and parameters. Only current documents may
+   govern later work. Missing or invalid survey handoffs become verification findings.
+3. **Source register**, when the task defines a structured Register, independently derives
+   source-backed engineering assertions before any delivery exists.
+4. **Baseline** publishes a complete, schema-valid skeleton of every required artifact,
+   including all sheets, rows, layers and sections, and builds the final ZIP immediately.
+5. **Quality** replaces provisional values with code-computed results. It uses worked
+   examples and supplied checking conventions first, maintains shared resource ledgers,
+   preserves intermediate calculations, and accumulates engineering decisions in the
+   narrative and Register together.
+6. **Optimize** considers the scored objective only after hard requirements are satisfied,
+   using discrete design alternatives and continuous parameter tuning without sacrificing
+   compliance. It may stop immediately when the task has no separate objective.
+7. **Prepare checks, verify and repair** re-read the original brief, independently reopen
+   the saved artifacts, run a captured read-only check program, attempt one targeted
+   repair, and rerun the same checks.
+
+The orchestrator checks artifact existence, non-empty content and container readability,
+then sends failures and unknowns back for repair. The last findings are written to
+`verification.json` in the task's workflow scratch directory. For a structured Register,
+preflight records the workbook location and task-order scope, and the orchestrator captures
+the independent source manifest before the baseline. A reverse audit traces decisions in
+the delivery back to original evidence and adds overlooked assertions. `register_gate.py`
+reopens the actual workbook and checks source, revision, locator, scope, quantities, units
+and qualifying text. Separate assertions can share a source clause and section. Conflicts,
+missing original files and unchecked scope stay unverified. General code checks can
+independently recompute engineering values and check cross-file consistency, placeholders,
+exact format rules and archive freshness where required by the brief.
+
 When a repair renders a previously readable delivery unreadable or regresses a known
 hard check, the workflow tries to restore the checkpoint and reruns the checks.
 An uncheckable requirement is reported as unverified. A local pass covers the checks
 expressed in the contract, with official scoring still handled by the evaluator.
 
 Current scope is file-based tasks whose outputs are inside the task workdir. The
-first pass uses the existing Bash task tool. If preflight fails to save a usable
-contract, solve attempts to recover it. The result is marked unverified if no
-usable contract exists when solve ends. The workflow shares the actual evaluator budget and
+workflow uses the existing Bash task tool. If preflight fails to save a usable contract,
+baseline attempts to recover it. The result is marked unverified if no usable contract
+exists when the delivery stages end. The workflow shares the actual evaluator budget and
 reserves parts of the remaining time for checking and repair. To compare with the
 previous single-pass host locally, set `ASTRA_PLE_WORKFLOW=0`.
 
@@ -74,6 +99,8 @@ uv run --with websockets env PYTHONPATH="$PLE_REPO/sample_submissions" \
   python "$ASTRA_REPO/scripts/ple/workflow_smoke.py"
 uv run --with websockets env PYTHONPATH="$PLE_REPO/sample_submissions" \
   python "$ASTRA_REPO/scripts/ple/test_register_gate.py"
+uv run --with websockets env PYTHONPATH="$PLE_REPO/sample_submissions" \
+  python "$ASTRA_REPO/scripts/ple/test_survey.py"
 ```
 
 ## Two-task evaluation

@@ -134,7 +134,7 @@ class RegisterGateTest(unittest.TestCase):
         self.assertIn('heating', findings[0]['detail'])
 
 class RegisterWorkflowTest(unittest.IsolatedAsyncioTestCase):
-    async def test_source_snapshot_precedes_solve_and_controls_final_verification(self):
+    async def test_source_snapshot_precedes_delivery_and_controls_final_verification(self):
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace)
             (root / 'basis.txt').write_text('65 kA while both sources operate')
@@ -156,13 +156,22 @@ class RegisterWorkflowTest(unittest.IsolatedAsyncioTestCase):
                 source = state / 'independent-register.json'
                 if phase == 'preflight':
                     (state / 'contract.json').write_text(json.dumps(contract))
+                elif phase == 'survey':
+                    (state / 'files-index.json').write_text(json.dumps(
+                        {'files': [{'path': 'basis.txt', 'bytes': 31, 'kind': 'txt'}]}))
+                    (state / 'authority.json').write_text(json.dumps(
+                        {'documents': [{'document': 'Basis', 'path': 'basis.txt', 'status': 'current'}],
+                         'conflicts': []}))
                 elif phase == 'source_register':
                     self.assertFalse(deliverable.exists())
                     source.write_text(json.dumps(dict(manifest, rows=[required])))
-                elif phase == 'solve':
+                elif phase == 'baseline':
+                    deliverable.write_bytes(workbook_bytes('64 kA'))
+                elif phase == 'quality':
                     replacement = dict(required, checks=[{'number': 64, 'unit': 'kA'}])
                     source.write_text(json.dumps(dict(manifest, rows=[replacement])))
-                    deliverable.write_bytes(workbook_bytes('64 kA'))
+                elif phase == 'optimize':
+                    pass
                 elif phase == 'prepare_checks':
                     (state / 'reverse-register.json').write_text(json.dumps(manifest))
                     (state / 'checks.py').write_text('print(\'[ {"id":"package","status":"pass","detail":"pass"} ]\')')
@@ -201,7 +210,8 @@ class RegisterWorkflowTest(unittest.IsolatedAsyncioTestCase):
                     return {'exit_code': process.returncode, 'output': output.decode(), 'truncated': False}
 
             await run_workflow(WorkspaceSession(), agent)
-            self.assertEqual(phases, ['preflight', 'source_register', 'solve', 'prepare_checks', 'repair'])
+            self.assertEqual(phases, ['preflight', 'survey', 'source_register', 'baseline',
+                                      'quality', 'optimize', 'prepare_checks', 'repair'])
             state, = root.glob('.astra-ple-*')
             self.assertEqual(json.loads((state / 'verification.json').read_text()), [])
 

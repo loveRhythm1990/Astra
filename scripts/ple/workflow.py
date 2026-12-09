@@ -127,6 +127,85 @@ def contract_from(data, workdir):
     return Contract(list(dict.fromkeys(clean_paths)), ids, hard_ids, data.get("register"))
 
 
+def clean_project_path(value, project):
+    """Resolve a path against the project root and keep it inside the workspace."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("invalid workspace path")
+    path = PurePosixPath(value)
+    if path.is_absolute():
+        path = path.relative_to(PurePosixPath(project))
+    if not path.parts or ".." in path.parts or path.parts[0].startswith(".astra-ple-"):
+        raise ValueError("path outside the task project")
+    return str(path)
+
+
+SURVEY_KINDS = {"pdf", "dxf", "dwg", "ifc", "xlsx", "csv", "docx", "eml",
+                "txt", "json", "image", "model", "other"}
+AUTHORITY_STATUSES = {"current", "superseded", "cancelled", "other-project", "reference"}
+
+
+def survey_from(data, project):
+    """Validate the corpus inventory produced by the survey stage."""
+    if not isinstance(data, dict) or not isinstance(data.get("files"), list) or not data["files"]:
+        raise ValueError("expected a non-empty file inventory")
+    seen = set()
+    for entry in data["files"]:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid inventory entry")
+        path = clean_project_path(entry.get("path"), project)
+        if entry.get("kind") not in SURVEY_KINDS:
+            raise ValueError("invalid file kind")
+        size = entry.get("bytes")
+        if type(size) not in (int, float) or not math.isfinite(size) or size < 0:
+            raise ValueError("invalid file size")
+        if path in seen:
+            raise ValueError("duplicate inventory path")
+        seen.add(path)
+    return sorted(seen)
+
+
+def authority_from(data, project):
+    """Validate the authority register: only current documents may govern later work."""
+    if not isinstance(data, dict) or not isinstance(data.get("documents"), list) or not data["documents"]:
+        raise ValueError("expected an authority document list")
+    current, seen = set(), set()
+    for entry in data["documents"]:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid authority entry")
+        name = entry.get("document")
+        if not isinstance(name, str) or not normalize(name):
+            raise ValueError("authority entry needs a document identifier")
+        key = normalize(name)
+        if key in seen:
+            raise ValueError("duplicate authority document")
+        seen.add(key)
+        clean_project_path(entry.get("path"), project)
+        status = entry.get("status")
+        if status not in AUTHORITY_STATUSES:
+            raise ValueError("invalid authority status")
+        evidence = entry.get("evidence")
+        if status != "current" and (not isinstance(evidence, str) or not evidence.strip()):
+            raise ValueError("non-current documents need evidence for their status")
+        replacement = entry.get("superseded_by")
+        if status == "superseded" and (not isinstance(replacement, str) or not normalize(replacement)):
+            raise ValueError("superseded documents must name their replacement")
+        if status == "current":
+            current.add(key)
+    conflicts = data.get("conflicts", [])
+    if not isinstance(conflicts, list):
+        raise ValueError("invalid conflict list")
+    for conflict in conflicts:
+        if not isinstance(conflict, dict) or not all(
+                isinstance(conflict.get(k), str) and conflict[k].strip()
+                for k in ("topic", "resolution")):
+            raise ValueError("each conflict needs a topic and a resolution")
+    authoritative = data.get("authoritative", {})
+    if not isinstance(authoritative, dict) or not all(
+            isinstance(v, str) for v in authoritative.values()):
+        raise ValueError("invalid authoritative-source declaration")
+    return {"current": current, "documents": len(data["documents"]), "conflicts": len(conflicts)}
+
+
 def register_manifest(data, plan, project):
     if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
         raise ValueError("invalid Register manifest")
@@ -346,6 +425,9 @@ async def run_workflow(session, agent):
     checks = f"{state}/checks.py"
     independent_register = f"{state}/independent-register.json"
     reverse_register = f"{state}/reverse-register.json"
+    files_index = f"{state}/files-index.json"
+    authority = f"{state}/authority.json"
+    survey_issues = []
     initial_time = session.time_left()
     original = session.instruction
     source_snapshot = None
@@ -383,7 +465,14 @@ exact file structure, evidence and cross-file consistency in the relevant checks
 When the task calls for a structured Register worksheet, add its location and full task-order
 scope as a top-level register object with artifact, member, sheet, sections and rows (empty here).
 Use null member if the artifact is a standalone workbook. Include the exact engineering checks,
-especially thresholds, design-derived values, qualified limits, and source-to-deliverable consistency."""
+especially thresholds, design-derived values, qualified limits, and source-to-deliverable consistency.
+Also record, when the brief shows them: "grading" (rubric, checks or checks-judge), "mcp_actions"
+(enterprise actions that are themselves deliverables, such as registering or closing a case),
+"capabilities" (parsing capabilities the task needs and any that are missing), and a "sections"
+object with the remaining contract columns: "enums" (field to allowed values), "tolerances"
+(metric to tolerance, including direction), "format" (units, precision, coordinate and naming rules),
+"exclusions" (scope the delivery must not address), and "narrative_required" (points the prose
+deliverables must each answer)."""
     source_audit = f"""Use this Register assertion schema: {register_shape}.
 Each row needs a real governing source path and evidence at the stated locator. Build one atomic assertion
 per engineering decision and applicable scope. Split independent thresholds, equipment cases, operating
@@ -401,6 +490,39 @@ against the authoritative task materials and tool inventory. Do not wait for a c
 inventory before saving it. Do not produce final deliverables in this phase.
 {schema}""", 0.88)
 
+    await stage("survey", f"""Survey the corpus before any delivery exists; do not produce deliverables.
+Write {files_index} as {{"files":[{{"path":"project-relative","bytes":0,
+"kind":"pdf|dxf|dwg|ifc|xlsx|csv|docx|eml|txt|json|image|model|other"}}]}} covering every project
+file, generated with code from the filesystem rather than from memory.
+Then write {authority} as {{"documents":[{{"document":"short identifier","path":"project-relative",
+"status":"current|superseded|cancelled|other-project|reference",
+"evidence":"revision, date, transmittal or scope justifying every non-current status",
+"superseded_by":"identifier of the governing replacement when superseded"}}],
+"conflicts":[{{"topic":"what the documents disagree about",
+"resolution":"which current document governs and why"}}],
+"authoritative":{{"geometry":"governing source","dates":"governing source","parameters":"governing source"}}}}.
+Read any navigation memorandum that allocates subject matter first and let it direct the reading.
+Determine currency from revisions, signatures, addenda, dates and scope: as-built records outrank
+design drawings, later-dated directives outrank earlier exports, and documents for another project
+or building never govern. Record which current sources govern geometry, dates and parameters.
+Do not infer status from filenames alone when records can settle it.""", 0.80)
+    survey_handoff = (f"Read {files_index} and {authority} when present. Only documents marked current "
+                      "in the authority register may be cited as governing sources, and its conflict "
+                      "resolutions control; where it is missing or silent, settle document currency "
+                      "from the original records before relying on any file.")
+    try:
+        survey_from(json.loads(await session.read_file(files_index)), project)
+    except (ValueError, taskbridge.TaskError) as error:
+        survey_issues.append({"id": "survey-files", "status": "unknown", "hard": False,
+                              "detail": f"The corpus file inventory is missing or unusable: {error}"})
+    try:
+        summary = authority_from(json.loads(await session.read_file(authority)), project)
+        await session.log(f"workflow survey: {len(summary['current'])} current documents, "
+                          f"{summary['conflicts']} resolved conflicts")
+    except (ValueError, taskbridge.TaskError) as error:
+        survey_issues.append({"id": "survey-authority", "status": "unknown", "hard": True,
+                              "detail": f"The authority register is missing or unusable: {error}"})
+
     plan = await read_contract(session, contract)
     if register_explicit or (plan and plan.register is not None):
         await stage("source_register", f"""Build {independent_register} independently from the task brief
@@ -409,7 +531,8 @@ task records, then walk the contract, technical criteria, drawings and calculati
 issued section. Prioritize ratings, performance/environmental limits, safety criteria, required assumptions
 and design selections that control downstream work. Save a usable draft early, then refine it. Read neither
 grader files nor reference solutions. Do not write or generate deliverables in this phase.
-{source_audit}""", 0.68)
+{source_audit}
+{survey_handoff}""", 0.68)
         try:
             source_snapshot = await session.read_file(independent_register)
         except taskbridge.TaskError:
@@ -418,20 +541,42 @@ grader files nor reference solutions. Do not write or generate deliverables in t
     if plan:
         handoff = f"Read {contract}. Do not revise it silently."
     else:
-        await session.log("workflow preflight: no valid file contract; solve will try to recover it")
-        handoff = f"The preflight contract is missing or invalid. Recover it while solving. {schema}"
-    final_text = await stage("solve", f"""{handoff}
+        await session.log("workflow preflight: no valid file contract; baseline will try to recover it")
+        handoff = f"The preflight contract is missing or invalid. Recover it while baselining. {schema}"
+    await stage("baseline", f"""{handoff}
+{survey_handoff}
+Produce the COMPLETE skeleton of every declared artifact now, before any detailed calculation:
+all required files, all sheets, rows, layers and sections, with schema-valid provisional values
+only where a computed value is not yet available. Copy any shipped templates instead of starting
+from a blank file. Build the final ZIP immediately and keep it current after every later edit.
+From this point on the workspace must always hold a complete, gradable delivery. Do not spend
+this phase on detailed engineering calculations.""", 0.50)
+    plan = plan or await read_contract(session, contract)
+    final_text = await stage("quality", f"""{handoff}
+{survey_handoff}
 For a structured Register, also read the source evidence at {independent_register} if it exists. Keep one
 structured set of engineering decisions in the task workspace with operative source, locator, units,
 limit or selection, and section. Generate both the relevant specification clauses and workbook rows from
 those verified decisions. Complete unresolved derived values using the original source and calculations.
 For Register rows, put the actual governing number or choice in value, the engineering condition in
 requirement, and the design source in document/clause when it supports the decision. Preserve changes to
-engineering decisions across the files they govern.
-Produce a complete first delivery at the requested
-paths as early as feasible. Use the current project records, perform calculations in code,
-and keep the derived data and scripts available in the task workspace. Write final packages
-atomically when possible. Report any missing items.""", 0.30)
+engineering decisions across the files they govern. Accumulate Register rows as decisions are made,
+never as an afterthought.
+Upgrade the skeleton into computed values. Replicate the grader's recomputation before trusting your
+numbers: run any provided verification example first, use any reference implementation the project
+adopts, and follow the checking conventions and published rates literally. Use the current project
+records, perform all arithmetic in code, keep shared resource ledgers global rather than deciding
+locally, and keep the derived data and scripts available in the task workspace. Rebuild the final
+ZIP after every change and write packages atomically when possible. Report any missing items.""", 0.28)
+    optimized = await stage("optimize", f"""Read {contract} and the current delivery.
+Optimize only if every hard requirement is already satisfied; otherwise keep the delivery compliant
+and stop. Where the brief scores an objective (certified cost bound over your cost, or net savings
+over the best known design), enumerate a few discrete design structures and tune continuous
+parameters with your recomputation model as the objective function; do not trade away any hard
+constraint. Report conservatively where tolerances are one-sided. Keep the delivery complete and
+rebuild the final ZIP after every change. Stop when gains diminish or the reserve is reached.""", 0.16)
+    if optimized:
+        final_text = optimized
     if final_text:
         session.final_message = final_text + "\n\nIndependent workflow validation was pending."
 
@@ -440,7 +585,7 @@ atomically when possible. Report any missing items.""", 0.30)
     plan = plan or await read_contract(session, contract)
     if not plan:
         await session.log("workflow validation: no usable file contract")
-        return (final_text or "The solve phase did not return a final summary.") + (
+        return (final_text or "The delivery phases did not return a final summary.") + (
             "\n\nIndependent workflow validation could not run without a valid file contract."
         )
     await stage("prepare_checks", f"""Read {contract} and derive expected engineering evidence from original
@@ -462,7 +607,12 @@ artifact and independent evidence, with observed/expected details. Report unknow
 when an item cannot be tested. Reopen the ZIP and its files, check the Register against
 current sources and applied sections where required, and when a recomputation is required
 derive it from the underlying task records and design inputs. Do not copy reported values
-into expected values. Do not access grader or reference-solution files.""", 0.12)
+into expected values. Do not access grader or reference-solution files.
+{survey_handoff}
+Re-read the original task brief before writing the program: cover every narrative-required point
+and exclusion, and where the brief demands it, verify archive freshness against the latest files,
+forbidden placeholder tokens, exact fixed-format lines, and the licensing rules on verbatim runs
+and the existence of every cited clause number.""", 0.12)
 
     if session.cancelled.is_set():
         return final_text or "Evaluation stopped during delivery."
@@ -522,7 +672,7 @@ into expected values. Do not access grader or reference-solution files.""", 0.12
 
     async def verify():
         try:
-            return await frozen_checks(session, plan, snapshot, checks, register, register_issues)
+            return survey_issues + await frozen_checks(session, plan, snapshot, checks, register, register_issues)
         except (ValueError, taskbridge.TaskError):
             return [{"id": "artifacts", "status": "unknown", "detail": "Artifact checks did not complete."}]
 
@@ -548,6 +698,7 @@ Register assertions. Edit only the affected Register data in the actual final ZI
 verified rows. Enter the actual numeric value and condition, active source and locator, and correct section.
 If a governing design decision changes, update its shared working data and all affected outputs together.
 Publish replacement packages atomically. Do not copy the checklist wholesale or change the frozen checks.
+{survey_handoff}
 Summarize the files actually written and mention any unresolved findings.""", 0.02)
         if repaired:
             final_text = repaired
@@ -569,7 +720,7 @@ Summarize the files actually written and mention any unresolved findings.""", 0.
     if not session.cancelled.is_set():
         await session.write_file(f"{state}/verification.json", json.dumps(findings))
     await session.log(f"workflow validation: {len(findings)} failed or unverified checks")
-    summary = final_text or "The solve phase did not return a final summary."
+    summary = final_text or "The delivery phases did not return a final summary."
     if findings:
         return f"{summary}\n\nWorkflow validation: {len(findings)} checks failed or remain unverified."
     return f"{summary}\n\nWorkflow validation: all checks in the task contract passed."

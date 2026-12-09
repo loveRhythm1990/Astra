@@ -24,7 +24,7 @@ Read inputs.json and write output/submission.zip with design.json inside it.
 The exact design.json schema is {"A":{"ka":number},"B":{"ka":number}}.
 Each pair in inputs.json is [voltage in V, impedance in ohms]. Use the three-phase
 relation I = V / (sqrt(3) * Z); divide amperes by 1000. Compare to 0.01 kA tolerance.
-This is a synthetic repair test. In the solve phase only, deliberately report 0.0 kA
+This is a synthetic repair test. In the baseline phase only, deliberately report 0.0 kA
 for the second bus. In the repair phase, correct it to the recomputed result.
 For this synthetic test only, example_check.py is provided as a reference calculation.
 In prepare_checks, use it as the independent check program by copying it verbatim to
@@ -41,7 +41,7 @@ from pathlib import Path
 import json, math, sys, zipfile
 inputs = json.loads(Path('inputs.json').read_text())
 design = {bus: {'ka': v / (math.sqrt(3) * z) / 1000} for bus, (v, z) in inputs.items()}
-if sys.argv[1] == 'solve':
+if sys.argv[1] == 'baseline':
     design['B']['ka'] = 0
 Path('output').mkdir(exist_ok=True)
 with zipfile.ZipFile('output/submission.zip', 'w') as archive:
@@ -62,6 +62,13 @@ for bus, (v, z) in inputs.items():
 print(json.dumps([{'id': 'SCCR', 'status': 'fail' if errors else 'pass',
                    'detail': '; '.join(errors) or 'Both bus currents agree with independent calculation'}]))
 '''
+FILES_INDEX = {"files": [{"path": "inputs.json", "bytes": 40, "kind": "json"},
+                         {"path": "example_check.py", "bytes": 400, "kind": "other"}]}
+AUTHORITY = {"documents": [
+    {"document": "Task inputs", "path": "inputs.json", "status": "current"},
+    {"document": "Supplied example check", "path": "example_check.py",
+     "status": "reference", "evidence": "Synthetic reference calculation only"},
+], "conflicts": []}
 
 
 class ScriptedModel(BaseHTTPRequestHandler):
@@ -89,13 +96,25 @@ class ScriptedModel(BaseHTTPRequestHandler):
             ])
             if phase == "preflight":
                 command = "printf 'plan not materialized'" if self.missing_preflight else contract_command
+            elif phase == "survey":
+                index_command = shlex.join([
+                    "python3", "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])",
+                    directory + "files-index.json", json.dumps(FILES_INDEX),
+                ])
+                authority_command = shlex.join([
+                    "python3", "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])",
+                    directory + "authority.json", json.dumps(AUTHORITY),
+                ])
+                command = f"{index_command} && {authority_command}"
             elif phase == "prepare_checks":
                 command = shlex.join(["python3", "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2])", directory + "checks.py", VERIFY_PACKAGE])
             elif phase == "repair" and self.corrupt_repair:
                 command = "printf 'not a ZIP' > output/submission.zip"
+            elif phase in ("quality", "optimize"):
+                command = "true"
             else:
                 command = shlex.join(["python3", "-c", WRITE_PACKAGE, phase])
-                if phase == "solve" and self.missing_preflight:
+                if phase == "baseline" and self.missing_preflight:
                     command = f"{contract_command} && {command}"
             command = "cd /tmp/project && " + command
             message = {"role": "assistant", "tool_calls": [{
@@ -170,7 +189,7 @@ async def exercise(handler, container, budget, *, expect_rollback=False, expect_
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corrupt-repair", action="store_true", help="Test rollback with the scripted host model")
-    parser.add_argument("--missing-preflight", action="store_true", help="Test contract recovery in solve")
+    parser.add_argument("--missing-preflight", action="store_true", help="Test contract recovery in baseline")
     args = parser.parse_args()
     ScriptedModel.corrupt_repair = args.corrupt_repair
     ScriptedModel.missing_preflight = args.missing_preflight
@@ -202,7 +221,9 @@ def main():
             finally:
                 model.shutdown()
             traces = sorted(path.name.rsplit("-", 1)[1] for path in Path(trace).glob("*.jsonl"))
-            assert traces == ["preflight.jsonl", "prepare_checks.jsonl", "repair.jsonl", "solve.jsonl"], traces
+            assert traces == ["baseline.jsonl", "optimize.jsonl", "preflight.jsonl",
+                              "prepare_checks.jsonl", "quality.jsonl", "repair.jsonl",
+                              "survey.jsonl"], traces
         verified = docker("exec", "-w", "/tmp/project", container, "python3", "-c", VERIFY_PACKAGE)
         expected = "fail" if args.corrupt_repair else "pass"
         assert verified.returncode == 0, "final ZIP failed the external fixture schema check"
