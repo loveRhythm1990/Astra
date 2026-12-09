@@ -155,7 +155,7 @@ def main(trace_dir):
         env = dict(os.environ, PORT=str(port), MODEL_NAME='smoke',
                    MODEL_API_KEY='local-only', MODEL_BASE_URL=f'http://127.0.0.1:{server.server_port}/v1',
                    ASTRA_PLE_BIN=str(ROOT / 'target/debug/astra-ple'),
-                   ASTRA_PLE_TRACE_DIR=trace_dir)
+                   ASTRA_PLE_TRACE_DIR=trace_dir, ASTRA_PLE_WORKFLOW='0')
         with subprocess.Popen([sys.executable, str(ROOT / 'scripts/ple/serve.py')], env=env) as process:
             try:
                 url = f'ws://127.0.0.1:{port}'
