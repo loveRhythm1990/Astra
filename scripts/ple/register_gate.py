@@ -150,12 +150,14 @@ def compare_rows(rows, requirements, source_root=None):
 
 
 def main():
-    if len(sys.argv) == 3:
+    workdir = Path.cwd().resolve()
+    file_mode = len(sys.argv) >= 3
+    if file_mode:
         register = json.loads(Path(sys.argv[1]).read_text())
     else:
         register = json.loads(sys.argv[1])
     path = Path(register["artifact"]).resolve()
-    if not path.is_relative_to(Path.cwd().resolve()):
+    if not path.is_relative_to(workdir):
         raise ValueError("Register artifact outside the workspace")
     try:
         if register.get("member"):
@@ -168,12 +170,13 @@ def main():
         else:
             with zipfile.ZipFile(path) as workbook:
                 rows = sheet_rows(workbook, register["sheet"])
-        results = compare_rows(rows, register["rows"], Path.cwd().resolve())
+        source_root = Path(sys.argv[3]).resolve() if len(sys.argv) == 4 else workdir
+        results = compare_rows(rows, register["rows"], source_root)
     except (ValueError, OSError, KeyError, IndexError, ET.ParseError, zipfile.BadZipFile) as error:
         results = [{"id": "register-readable", "status": "fail", "hard": True,
                     "detail": f"Cannot read the final Register: {error}"}]
     payload = json.dumps(results, ensure_ascii=False)
-    if len(sys.argv) == 3:
+    if file_mode:
         Path(sys.argv[2]).write_text(payload)
     else:
         print(payload)

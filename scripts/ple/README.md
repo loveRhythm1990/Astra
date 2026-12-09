@@ -12,14 +12,9 @@ the workflow resolves relative artifacts against the project root and passes abs
 container paths for its handoff files.
 
 ```text
-preflight -> survey -> source_register (if requested) -> baseline -> quality -> optimize
-                                                              |
-                                                              v
-                                                       complete final files
-                                                              |
-prepare_checks -> reverse audit + captured check program -> read back + verify
-                                                             |
-                                                      findings.json -> repair -> same checks
+preflight -> survey -> source_register (if requested) -> baseline -> quality
+    -> prepare_checks -> verify -> repair and reverify (if needed)
+    -> optimize, verify and publish candidate (if a single artifact passed)
 ```
 
 The stages implement the full single-task delivery loop:
@@ -31,8 +26,10 @@ The stages implement the full single-task delivery loop:
 2. **Survey** writes `files-index.json` and `authority.json`. The inventory covers the
    project corpus; the authority register records current, superseded, cancelled,
    other-project and reference documents with evidence, conflict resolutions and the
-   governing sources for geometry, dates and parameters. Only current documents may
-   govern later work. Missing or invalid survey handoffs become verification findings.
+   governing sources for geometry, dates and parameters. The workflow checks that listed
+   files exist and that replacements and governing references name current documents.
+   A validated handoff guides the agent back to the original records. Invalid handoffs
+   become verification findings and are left out of subsequent phase instructions.
 3. **Source register**, when the task defines a structured Register, independently derives
    source-backed engineering assertions before any delivery exists.
 4. **Baseline** publishes a complete, schema-valid skeleton of every required artifact,
@@ -41,12 +38,12 @@ The stages implement the full single-task delivery loop:
    examples and supplied checking conventions first, maintains shared resource ledgers,
    preserves intermediate calculations, and accumulates engineering decisions in the
    narrative and Register together.
-6. **Optimize** considers the scored objective only after hard requirements are satisfied,
-   using discrete design alternatives and continuous parameter tuning without sacrificing
-   compliance. It may stop immediately when the task has no separate objective.
-7. **Prepare checks, verify and repair** re-read the original brief, independently reopen
+6. **Prepare checks, verify and repair** re-read the original brief, independently reopen
    the saved artifacts, run a captured read-only check program, attempt one targeted
    repair, and rerun the same checks.
+7. **Optimize** starts after local verification passes for a task with one published artifact.
+   The agent writes a separate candidate. The same checks reopen it against the original
+   project inputs. A successful, verified candidate replaces the published artifact atomically.
 
 The orchestrator checks artifact existence, non-empty content and container readability,
 then sends failures and unknowns back for repair. The last findings are written to
@@ -67,8 +64,9 @@ expressed in the contract, with official scoring still handled by the evaluator.
 
 Current scope is file-based tasks whose outputs are inside the task workdir. The
 workflow uses the existing Bash task tool. If preflight fails to save a usable contract,
-baseline attempts to recover it. The result is marked unverified if no usable contract
-exists when the delivery stages end. The workflow shares the actual evaluator budget and
+baseline attempts to recover it, and quality reads the recovered contract when available.
+The result is marked unverified if no usable contract exists when the delivery stages end.
+The workflow shares the actual evaluator budget and
 reserves parts of the remaining time for checking and repair. To compare with the
 previous single-pass host locally, set `ASTRA_PLE_WORKFLOW=0`.
 

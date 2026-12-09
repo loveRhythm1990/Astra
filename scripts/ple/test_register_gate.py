@@ -211,7 +211,7 @@ class RegisterWorkflowTest(unittest.IsolatedAsyncioTestCase):
 
             await run_workflow(WorkspaceSession(), agent)
             self.assertEqual(phases, ['preflight', 'survey', 'source_register', 'baseline',
-                                      'quality', 'optimize', 'prepare_checks', 'repair'])
+                                      'quality', 'prepare_checks', 'repair', 'optimize'])
             state, = root.glob('.astra-ple-*')
             self.assertEqual(json.loads((state / 'verification.json').read_text()), [])
 

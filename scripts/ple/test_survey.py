@@ -12,6 +12,35 @@ import taskbridge
 from workflow import AgentResult, authority_from, run_workflow, survey_from
 
 
+class WorkspaceSession:
+    def __init__(self, root, artifact):
+        self.workdir = str(root)
+        self.instruction = f'Write {artifact}.'
+        self.cancelled = asyncio.Event()
+
+    def time_left(self):
+        return 600
+
+    async def log(self, _message):
+        pass
+
+    async def write_file(self, path, contents):
+        Path(path).write_bytes(contents if isinstance(contents, bytes) else contents.encode())
+
+    async def read_file(self, path):
+        try:
+            return Path(path).read_bytes()
+        except FileNotFoundError as error:
+            raise taskbridge.TaskError(str(error)) from error
+
+    async def exec(self, command, timeout_sec):
+        process = await asyncio.create_subprocess_shell(
+            command, cwd=self.workdir, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        output, _ = await asyncio.wait_for(process.communicate(), timeout_sec)
+        return {'exit_code': process.returncode, 'output': output.decode(), 'truncated': False}
+
+
 class SurveyValidationTest(unittest.TestCase):
     def setUp(self):
         self.inventory = {
@@ -39,6 +68,7 @@ class SurveyValidationTest(unittest.TestCase):
             {'path': '../basis.txt', 'bytes': 1, 'kind': 'txt'},
             {'path': '.astra-ple-secret/basis.txt', 'bytes': 1, 'kind': 'txt'},
             {'path': 'basis.txt', 'bytes': 1, 'kind': 'executable'},
+            {'path': 'basis.txt', 'bytes': 1, 'kind': ['txt']},
             {'path': 'basis.txt', 'bytes': -1, 'kind': 'txt'},
             {'path': 'basis.txt', 'bytes': float('nan'), 'kind': 'txt'},
         ]
@@ -65,6 +95,15 @@ class SurveyValidationTest(unittest.TestCase):
         bad_status = copy.deepcopy(self.authority)
         bad_status['documents'][0]['status'] = 'latest'
         cases.append(bad_status)
+        wrong_type = copy.deepcopy(self.authority)
+        wrong_type['documents'][0]['status'] = ['current']
+        cases.append(wrong_type)
+        stale_authority = copy.deepcopy(self.authority)
+        stale_authority['authoritative']['parameters'] = 'Old Basis'
+        cases.append(stale_authority)
+        dangling_replacement = copy.deepcopy(self.authority)
+        dangling_replacement['documents'][1]['superseded_by'] = 'Unknown Basis'
+        cases.append(dangling_replacement)
         duplicate = copy.deepcopy(self.authority)
         duplicate['documents'].append({'document': 'design   basis', 'path': 'copy.txt', 'status': 'current'})
         cases.append(duplicate)
@@ -78,7 +117,7 @@ class SurveyValidationTest(unittest.TestCase):
 
 
 class SurveyWorkflowTest(unittest.IsolatedAsyncioTestCase):
-    async def test_missing_survey_handoffs_remain_unverified_after_repair(self):
+    async def test_invalid_survey_handoffs_are_not_used_after_failed_validation(self):
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace)
             phases = []
@@ -88,14 +127,20 @@ class SurveyWorkflowTest(unittest.IsolatedAsyncioTestCase):
                                   'check': 'open the final archive', 'hard': True}],
             }
 
-            async def agent(phase, _prompt, _reserve):
+            async def agent(phase, prompt, _reserve):
                 phases.append(phase)
                 state, = root.glob('.astra-ple-*')
                 if phase == 'preflight':
                     (state / 'contract.json').write_text(json.dumps(contract))
                 elif phase == 'survey':
-                    pass
+                    (state / 'files-index.json').write_text(json.dumps(
+                        {'files': [{'path': 'missing.txt', 'bytes': 31, 'kind': 'txt'}]}))
+                    (state / 'authority.json').write_text(json.dumps(
+                        {'documents': [{'document': 'Invalid', 'path': 'missing.txt', 'status': ['current']}]}))
                 elif phase == 'baseline':
+                    self.assertIn('Resolve document currency from the original task records.', prompt)
+                    self.assertNotIn('authority.json', prompt)
+                    self.assertNotIn('files-index.json', prompt)
                     with zipfile.ZipFile(root / 'submission.zip', 'w') as delivery:
                         delivery.writestr('answer.json', '{"status":"complete"}')
                 elif phase == 'prepare_checks':
@@ -104,47 +149,80 @@ class SurveyWorkflowTest(unittest.IsolatedAsyncioTestCase):
                     )
                 return AgentResult('completed', 'Delivery written.')
 
-            class WorkspaceSession:
-                workdir = workspace
-                instruction = 'Write submission.zip.'
-                cancelled = asyncio.Event()
-
-                @staticmethod
-                def time_left():
-                    return 600
-
-                @staticmethod
-                async def log(_message):
-                    pass
-
-                @staticmethod
-                async def write_file(path, contents):
-                    Path(path).write_bytes(contents if isinstance(contents, bytes) else contents.encode())
-
-                @staticmethod
-                async def read_file(path):
-                    try:
-                        return Path(path).read_bytes()
-                    except FileNotFoundError as error:
-                        raise taskbridge.TaskError(str(error)) from error
-
-                @staticmethod
-                async def exec(command, timeout_sec):
-                    process = await asyncio.create_subprocess_shell(
-                        command, cwd=root, stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                    )
-                    output, _ = await asyncio.wait_for(process.communicate(), timeout_sec)
-                    return {'exit_code': process.returncode, 'output': output.decode(), 'truncated': False}
-
-            result = await run_workflow(WorkspaceSession(), agent)
-            self.assertEqual(phases, ['preflight', 'survey', 'baseline', 'quality', 'optimize',
-                                      'prepare_checks', 'repair'])
+            result = await run_workflow(WorkspaceSession(root, 'submission.zip'), agent)
+            self.assertEqual(phases, ['preflight', 'survey', 'baseline', 'quality', 'prepare_checks', 'repair'])
             state, = root.glob('.astra-ple-*')
             findings = json.loads((state / 'verification.json').read_text())
             self.assertEqual({finding['id'] for finding in findings}, {'survey-files', 'survey-authority'})
             self.assertTrue(all(finding['status'] == 'unknown' for finding in findings))
             self.assertIn('2 checks failed or remain unverified', result)
+
+    async def test_optimization_only_publishes_a_validated_candidate(self):
+        for variant in ('pass', 'damaged', 'regression', 'stopped', 'cancelled', 'absolute-check', 'published-changed'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as workspace:
+                await self.exercise_optimization(Path(workspace), variant)
+
+    async def exercise_optimization(self, root, variant):
+        name = 'output/submission.zip'
+        published = root / name
+        published.parent.mkdir()
+        (root / 'limits.json').write_text('8')
+        (published.parent / 'formula.json').write_text('0')
+        session = WorkspaceSession(root, name)
+        contract = {'artifacts': [name], 'requirements': [
+            {'id': 'minimum', 'source': 'limits.json', 'check': 'compare with source', 'hard': True},
+        ]}
+
+        def write_package(path, value):
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('answer.json', json.dumps(value))
+
+        async def agent(phase, _prompt, _reserve):
+            state, = root.glob('.astra-ple-*')
+            if phase == 'preflight':
+                (state / 'contract.json').write_text(json.dumps(contract))
+            elif phase == 'survey':
+                (state / 'files-index.json').write_text(json.dumps({'files': [
+                    {'path': 'limits.json', 'bytes': 1, 'kind': 'json'},
+                    {'path': 'output/formula.json', 'bytes': 1, 'kind': 'json'},
+                ]}))
+                (state / 'authority.json').write_text(json.dumps({'documents': [
+                    {'document': 'Limits', 'path': 'limits.json', 'status': 'current'},
+                ]}))
+            elif phase == 'baseline':
+                write_package(published, 8)
+            elif phase == 'prepare_checks':
+                checked_path = str(published) if variant == 'absolute-check' else name
+                (state / 'checks.py').write_text(f'''
+from pathlib import Path
+import json, zipfile
+with zipfile.ZipFile({checked_path!r}) as archive:
+    value = json.loads(archive.read('answer.json'))
+minimum = json.loads(Path('limits.json').read_text()) + json.loads(Path('output/formula.json').read_text())
+print(json.dumps([{{'id': 'minimum', 'status': 'pass' if value >= minimum else 'fail', 'detail': 'minimum'}}]))
+''')
+            elif phase == 'optimize':
+                candidate = state / 'candidate' / name
+                if variant == 'damaged':
+                    candidate.write_text('invalid ZIP')
+                elif variant == 'regression':
+                    write_package(candidate, 2)
+                    (candidate.parent.parent / 'limits.json').write_text('0')
+                else:
+                    write_package(candidate, 9)
+                if variant == 'published-changed':
+                    published.write_text('published file was changed outside staging')
+                if variant == 'cancelled':
+                    session.cancelled.set()
+                if variant == 'stopped':
+                    return AgentResult('stopped')
+            else:
+                self.assertEqual(phase, 'quality')
+            return AgentResult('completed', 'Fixture completed.')
+
+        await run_workflow(session, agent)
+        with zipfile.ZipFile(published) as archive:
+            self.assertEqual(json.loads(archive.read('answer.json')), 9 if variant == 'pass' else 8)
 
 
 if __name__ == '__main__':

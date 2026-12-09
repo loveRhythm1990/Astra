@@ -111,6 +111,9 @@ class ScriptedModel(BaseHTTPRequestHandler):
             elif phase == "repair" and self.corrupt_repair:
                 command = "printf 'not a ZIP' > output/submission.zip"
             elif phase in ("quality", "optimize"):
+                if phase == "quality" and self.missing_preflight:
+                    assert f"Read {directory}contract.json." in prompt
+                    assert "Recover it while baselining" not in prompt
                 command = "true"
             else:
                 command = shlex.join(["python3", "-c", WRITE_PACKAGE, phase])
@@ -221,9 +224,11 @@ def main():
             finally:
                 model.shutdown()
             traces = sorted(path.name.rsplit("-", 1)[1] for path in Path(trace).glob("*.jsonl"))
-            assert traces == ["baseline.jsonl", "optimize.jsonl", "preflight.jsonl",
-                              "prepare_checks.jsonl", "quality.jsonl", "repair.jsonl",
-                              "survey.jsonl"], traces
+            expected_traces = ["baseline.jsonl", "preflight.jsonl", "prepare_checks.jsonl",
+                               "quality.jsonl", "repair.jsonl", "survey.jsonl"]
+            if not args.corrupt_repair:
+                expected_traces.append("optimize.jsonl")
+            assert traces == sorted(expected_traces), traces
         verified = docker("exec", "-w", "/tmp/project", container, "python3", "-c", VERIFY_PACKAGE)
         expected = "fail" if args.corrupt_repair else "pass"
         assert verified.returncode == 0, "final ZIP failed the external fixture schema check"

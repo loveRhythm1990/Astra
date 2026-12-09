@@ -94,6 +94,84 @@ print('true')
 '''
 
 
+CHECK_SURVEY_FILES = '''
+import json
+from pathlib import Path
+import sys
+
+root = Path.cwd().resolve()
+data = json.loads(Path(sys.argv[1]).read_text())
+for row in data[sys.argv[2]]:
+    path = (root / row['path']).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        print('false')
+        break
+else:
+    print('true')
+'''
+
+
+OPTIMIZE_ARTIFACT = '''
+import filecmp
+from pathlib import Path
+import shutil
+import sys
+
+root = Path.cwd().resolve()
+scratch = Path(sys.argv[1]).resolve()
+name = Path(sys.argv[2])
+operation = sys.argv[3]
+candidate = scratch / 'candidate'
+validation = scratch / 'validated-candidate'
+saved = scratch / 'verified-artifact'
+published = root / name
+staged = candidate / name
+verified = validation / name
+if not scratch.is_relative_to(root) or not published.parent.resolve().is_relative_to(root):
+    raise ValueError('artifact outside workspace')
+
+if operation == 'stage':
+    if published.is_symlink() or not published.is_file():
+        raise ValueError('published artifact must be a regular file')
+    staged.parent.mkdir(parents=True)
+    shutil.copyfile(published, saved)
+    shutil.copyfile(saved, staged)
+elif operation == 'mirror':
+    if staged.is_symlink() or not staged.resolve().is_relative_to(candidate) or not staged.is_file():
+        raise ValueError('candidate must be a regular file inside the staging directory')
+    # Build a separate view so candidate working files cannot replace the original inputs to the checks.
+    verified.parent.mkdir(parents=True)
+    shutil.copyfile(staged, verified)
+    source_dir, candidate_dir = root, validation
+    for part in name.parts:
+        for sibling in source_dir.iterdir():
+            target = candidate_dir / sibling.name
+            if sibling.name != part and not sibling.name.startswith('.astra-ple-') and not target.exists():
+                target.symlink_to(sibling)
+        source_dir /= part
+        candidate_dir /= part
+elif operation == 'restore' or operation == 'promote':
+    unchanged = published.is_file() and not published.is_symlink() and filecmp.cmp(published, saved, shallow=False)
+    if not unchanged:
+        published.parent.mkdir(parents=True, exist_ok=True)
+        restored = scratch / 'restored-artifact'
+        shutil.copyfile(saved, restored)
+        restored.replace(published)
+        print('false')
+        sys.exit()
+    if operation == 'promote':
+        if verified.is_symlink() or not verified.is_file():
+            raise ValueError('verified candidate must be a regular file')
+        if filecmp.cmp(published, verified, shallow=False):
+            print('false')
+            sys.exit()
+        verified.replace(published)
+else:
+    raise ValueError('unknown optimization operation')
+print('true')
+'''
+
+
 def contract_from(data, workdir):
     """Accept a plan only if it names concrete, workspace-owned files/checks."""
     if not isinstance(data, dict):
@@ -153,10 +231,11 @@ def survey_from(data, project):
         if not isinstance(entry, dict):
             raise ValueError("invalid inventory entry")
         path = clean_project_path(entry.get("path"), project)
-        if entry.get("kind") not in SURVEY_KINDS:
+        kind = entry.get("kind")
+        if not isinstance(kind, str) or kind not in SURVEY_KINDS:
             raise ValueError("invalid file kind")
         size = entry.get("bytes")
-        if type(size) not in (int, float) or not math.isfinite(size) or size < 0:
+        if type(size) is not int or size < 0:
             raise ValueError("invalid file size")
         if path in seen:
             raise ValueError("duplicate inventory path")
@@ -168,7 +247,7 @@ def authority_from(data, project):
     """Validate the authority register: only current documents may govern later work."""
     if not isinstance(data, dict) or not isinstance(data.get("documents"), list) or not data["documents"]:
         raise ValueError("expected an authority document list")
-    current, seen = set(), set()
+    current, seen, replacements = set(), set(), set()
     for entry in data["documents"]:
         if not isinstance(entry, dict):
             raise ValueError("invalid authority entry")
@@ -181,16 +260,20 @@ def authority_from(data, project):
         seen.add(key)
         clean_project_path(entry.get("path"), project)
         status = entry.get("status")
-        if status not in AUTHORITY_STATUSES:
+        if not isinstance(status, str) or status not in AUTHORITY_STATUSES:
             raise ValueError("invalid authority status")
         evidence = entry.get("evidence")
         if status != "current" and (not isinstance(evidence, str) or not evidence.strip()):
             raise ValueError("non-current documents need evidence for their status")
         replacement = entry.get("superseded_by")
-        if status == "superseded" and (not isinstance(replacement, str) or not normalize(replacement)):
-            raise ValueError("superseded documents must name their replacement")
+        if status == "superseded":
+            if not isinstance(replacement, str) or not normalize(replacement):
+                raise ValueError("superseded documents must name their replacement")
+            replacements.add(normalize(replacement))
         if status == "current":
             current.add(key)
+    if not current or not replacements <= current:
+        raise ValueError("the register needs current documents and current replacements")
     conflicts = data.get("conflicts", [])
     if not isinstance(conflicts, list):
         raise ValueError("invalid conflict list")
@@ -201,8 +284,8 @@ def authority_from(data, project):
             raise ValueError("each conflict needs a topic and a resolution")
     authoritative = data.get("authoritative", {})
     if not isinstance(authoritative, dict) or not all(
-            isinstance(v, str) for v in authoritative.values()):
-        raise ValueError("invalid authoritative-source declaration")
+            isinstance(v, str) and normalize(v) in current for v in authoritative.values()):
+        raise ValueError("authoritative sources must identify current documents in the register")
     return {"current": current, "documents": len(data["documents"]), "conflicts": len(conflicts)}
 
 
@@ -349,8 +432,8 @@ def project_directory(session):
     return root
 
 
-async def task_json(session, command, timeout=25):
-    command = f"cd {shlex.quote(str(project_directory(session)))} && {command}"
+async def task_json(session, command, timeout=25, *, workdir=None):
+    command = f"cd {shlex.quote(str(workdir or project_directory(session)))} && {command}"
     result = await session.exec(command, timeout_sec=timeout)
     if result.get("exit_code") != 0 or result.get("truncated"):
         raise ValueError("task check did not return complete output")
@@ -361,8 +444,9 @@ def python_command(script, *args):
     return shlex.join(["python3", "-c", script, *args])
 
 
-async def frozen_checks(session, plan, script, script_path, register, register_issues):
-    invalid = await task_json(session, python_command(CHECK_ARTIFACTS, json.dumps(plan.artifacts)))
+async def frozen_checks(session, plan, script, script_path, register, register_issues, *, candidate=None):
+    project = project_directory(session)
+    invalid = await task_json(session, python_command(CHECK_ARTIFACTS, json.dumps(plan.artifacts)), workdir=candidate)
     if not isinstance(invalid, list) or any(path not in plan.artifacts for path in invalid):
         raise ValueError("invalid artifact-check result")
     findings = list(register_issues) + [
@@ -372,12 +456,27 @@ async def frozen_checks(session, plan, script, script_path, register, register_i
     if script:
         # Run the captured program both times. A repair cannot silently change
         # the check implementation or replace the evidence with a claim.
-        runner = (
-            "import base64,sys; code=base64.b64decode(sys.argv[1]); path=sys.argv[2]; "
-            "sys.argv=[path]; exec(compile(code,path,'exec'),{'__name__':'__main__','__file__':path})"
-        )
+        runner = '''
+import base64, json, os, sys
+from pathlib import Path
+
+_, encoded, path, original = sys.argv
+if original != '[]':
+    published = {Path(name).resolve() for name in json.loads(original)}
+
+    def read_candidate(event, args):
+        if event == 'open' and isinstance(args[0], (str, bytes)):
+            if Path(os.fsdecode(args[0])).resolve() in published:
+                raise PermissionError('the checker must reopen the staged artifact')
+
+    sys.addaudithook(read_candidate)
+sys.argv = [path]
+exec(compile(base64.b64decode(encoded), path, 'exec'), {'__name__': '__main__', '__file__': path})
+'''
+        published = [str(project / name) for name in plan.artifacts] if candidate else []
         try:
-            result = await task_json(session, python_command(runner, script, script_path), timeout=90)
+            result = await task_json(session, python_command(runner, script, script_path, json.dumps(published)),
+                                     timeout=90, workdir=candidate)
             findings.extend(dict(check, hard=check["id"] in plan.hard_ids)
                             for check in check_results(result, plan.ids))
         except (ValueError, taskbridge.TaskError):
@@ -396,8 +495,8 @@ async def frozen_checks(session, plan, script, script_path, register, register_i
             program_path = str(state / "register_gate.py")
             await session.write_file(program_path, program)
             command = shlex.join(["python3", program_path,
-                                  str(state / "merged-register.json"), output])
-            result = await session.exec(f"cd {shlex.quote(str(project_directory(session)))} && {command}", timeout_sec=90)
+                                  str(state / "merged-register.json"), output, str(project)])
+            result = await session.exec(f"cd {shlex.quote(str(candidate or project))} && {command}", timeout_sec=90)
             if result.get("exit_code") != 0:
                 raise ValueError("Register program failed")
             data = json.loads(await session.read_file(output))
@@ -500,23 +599,28 @@ Then write {authority} as {{"documents":[{{"document":"short identifier","path":
 "superseded_by":"identifier of the governing replacement when superseded"}}],
 "conflicts":[{{"topic":"what the documents disagree about",
 "resolution":"which current document governs and why"}}],
-"authoritative":{{"geometry":"governing source","dates":"governing source","parameters":"governing source"}}}}.
+"authoritative":{{"geometry":"current document identifier","dates":"current document identifier",
+"parameters":"current document identifier"}}}}. Use distinct identifiers for different revisions.
 Read any navigation memorandum that allocates subject matter first and let it direct the reading.
 Determine currency from revisions, signatures, addenda, dates and scope: as-built records outrank
 design drawings, later-dated directives outrank earlier exports, and documents for another project
 or building never govern. Record which current sources govern geometry, dates and parameters.
 Do not infer status from filenames alone when records can settle it.""", 0.80)
-    survey_handoff = (f"Read {files_index} and {authority} when present. Only documents marked current "
-                      "in the authority register may be cited as governing sources, and its conflict "
-                      "resolutions control; where it is missing or silent, settle document currency "
-                      "from the original records before relying on any file.")
+    survey_handoff = "Resolve document currency from the original task records."
     try:
         survey_from(json.loads(await session.read_file(files_index)), project)
+        if await task_json(session, python_command(CHECK_SURVEY_FILES, files_index, "files")) is not True:
+            raise ValueError("inventory lists a missing or out-of-workspace file")
+        survey_handoff += f" Use the file inventory at {files_index} for navigation."
     except (ValueError, taskbridge.TaskError) as error:
         survey_issues.append({"id": "survey-files", "status": "unknown", "hard": False,
                               "detail": f"The corpus file inventory is missing or unusable: {error}"})
     try:
         summary = authority_from(json.loads(await session.read_file(authority)), project)
+        if await task_json(session, python_command(CHECK_SURVEY_FILES, authority, "documents")) is not True:
+            raise ValueError("authority register lists a missing or out-of-workspace file")
+        survey_handoff += (f" Use the current sources and conflict resolutions in {authority} "
+                           "where corroborated by the original records.")
         await session.log(f"workflow survey: {len(summary['current'])} current documents, "
                           f"{summary['conflicts']} resolved conflicts")
     except (ValueError, taskbridge.TaskError) as error:
@@ -552,7 +656,9 @@ from a blank file. Build the final ZIP immediately and keep it current after eve
 From this point on the workspace must always hold a complete, gradable delivery. Do not spend
 this phase on detailed engineering calculations.""", 0.50)
     plan = plan or await read_contract(session, contract)
-    final_text = await stage("quality", f"""{handoff}
+    quality_handoff = (f"Read {contract}. Do not revise it silently." if plan else
+                       f"Reconstruct the missing or invalid contract while computing the design. {schema}")
+    final_text = await stage("quality", f"""{quality_handoff}
 {survey_handoff}
 For a structured Register, also read the source evidence at {independent_register} if it exists. Keep one
 structured set of engineering decisions in the task workspace with operative source, locator, units,
@@ -568,15 +674,6 @@ adopts, and follow the checking conventions and published rates literally. Use t
 records, perform all arithmetic in code, keep shared resource ledgers global rather than deciding
 locally, and keep the derived data and scripts available in the task workspace. Rebuild the final
 ZIP after every change and write packages atomically when possible. Report any missing items.""", 0.28)
-    optimized = await stage("optimize", f"""Read {contract} and the current delivery.
-Optimize only if every hard requirement is already satisfied; otherwise keep the delivery compliant
-and stop. Where the brief scores an objective (certified cost bound over your cost, or net savings
-over the best known design), enumerate a few discrete design structures and tune continuous
-parameters with your recomputation model as the objective function; do not trade away any hard
-constraint. Report conservatively where tolerances are one-sided. Keep the delivery complete and
-rebuild the final ZIP after every change. Stop when gains diminish or the reserve is reached.""", 0.16)
-    if optimized:
-        final_text = optimized
     if final_text:
         session.final_message = final_text + "\n\nIndependent workflow validation was pending."
 
@@ -601,6 +698,8 @@ numbers, omitted qualifiers, decision basis, unresolved choices and actual secti
 The harness will check the real workbook. Write
 an independent, read-only Python check program at {checks}; do not change the delivery.
 The program is launched in the task workdir with the standard library available.
+Open delivered artifacts relative to the current working directory so the same checks can validate
+an unpublished candidate. Resolve supporting project inputs from the project records.
 It must print only a JSON list with exactly one object per requirement (id, status,
 detail), where status is pass, fail or unknown. Derive pass/fail from the saved
 artifact and independent evidence, with observed/expected details. Report unknown
@@ -612,7 +711,7 @@ into expected values. Do not access grader or reference-solution files.
 Re-read the original task brief before writing the program: cover every narrative-required point
 and exclusion, and where the brief demands it, verify archive freshness against the latest files,
 forbidden placeholder tokens, exact fixed-format lines, and the licensing rules on verbatim runs
-and the existence of every cited clause number.""", 0.12)
+and the existence of every cited clause number.""", 0.16)
 
     if session.cancelled.is_set():
         return final_text or "Evaluation stopped during delivery."
@@ -670,9 +769,10 @@ and the existence of every cited clause number.""", 0.12)
     else:
         register = None
 
-    async def verify():
+    async def verify(candidate=None):
         try:
-            return survey_issues + await frozen_checks(session, plan, snapshot, checks, register, register_issues)
+            return survey_issues + await frozen_checks(session, plan, snapshot, checks, register, register_issues,
+                                                       candidate=candidate)
         except (ValueError, taskbridge.TaskError):
             return [{"id": "artifacts", "status": "unknown", "detail": "Artifact checks did not complete."}]
 
@@ -699,7 +799,7 @@ verified rows. Enter the actual numeric value and condition, active source and l
 If a governing design decision changes, update its shared working data and all affected outputs together.
 Publish replacement packages atomically. Do not copy the checklist wholesale or change the frozen checks.
 {survey_handoff}
-Summarize the files actually written and mention any unresolved findings.""", 0.02)
+Summarize the files actually written and mention any unresolved findings.""", 0.08)
         if repaired:
             final_text = repaired
         if not session.cancelled.is_set():
@@ -716,6 +816,41 @@ Summarize the files actually written and mention any unresolved findings.""", 0.
                     findings = await verify()
                 except (ValueError, taskbridge.TaskError):
                     await session.log("workflow repair: could not restore the artifact checkpoint")
+
+    if session.cancelled.is_set():
+        return final_text or "Evaluation stopped during delivery."
+    if not findings and len(plan.artifacts) == 1:
+        name, = plan.artifacts
+        candidate = f"{state}/candidate"
+
+        async def candidate_operation(operation):
+            return await task_json(session, python_command(OPTIMIZE_ARTIFACT, state, name, operation)) is True
+
+        if final_text:
+            session.final_message = final_text
+        try:
+            if await candidate_operation("stage"):
+                optimized = await stage("optimize", f"""The published artifact passed independent verification.
+Read {contract} and use {candidate}/{name} as the candidate. If the brief gives a scored objective,
+evaluate alternatives against it while preserving verified requirements. Write any improved artifact
+only to {candidate}/{name}. Keep the published artifact and original records read-only. Summarize any
+improvement and its objective value. When no viable improvement exists, keep the candidate unchanged.""", 0.04)
+                if session.cancelled.is_set():
+                    return final_text or "Evaluation stopped during optimization."
+                candidate_passed = (optimized and await candidate_operation("mirror")
+                                    and not await verify(f"{state}/validated-candidate"))
+                if candidate_passed and await candidate_operation("promote"):
+                    final_text = optimized
+                    await session.log("workflow optimize: promoted the independently verified candidate")
+                else:
+                    await candidate_operation("restore")
+                    await session.log("workflow optimize: retained the verified delivery")
+        except (ValueError, taskbridge.TaskError):
+            try:
+                await candidate_operation("restore")
+            except (ValueError, taskbridge.TaskError):
+                await session.log("workflow optimize: could not confirm the published checkpoint")
+            await session.log("workflow optimize: could not verify or publish the candidate")
 
     if not session.cancelled.is_set():
         await session.write_file(f"{state}/verification.json", json.dumps(findings))
