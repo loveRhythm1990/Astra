@@ -14,7 +14,7 @@ import zipfile
 
 NS = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
-COLUMNS = ("document", "clause", "value", "applies_to")
+BASE_COLUMNS = ("document", "clause", "value")
 SCALED_UNITS = (
     {"a": 1, "ka": 1_000}, {"v": 1, "kv": 1_000},
     {"w": 1, "kw": 1_000, "mw": 1_000_000},
@@ -74,7 +74,54 @@ def source_matches(observed, expected, revision):
                for citation in re.split(r"[;；\n]", observed))
 
 
-def sheet_rows(workbook, sheet):
+def clause_count(text):
+    """Count explicit clause locators without splitting ordinary prose commas."""
+    locator = (r"(?:and\s+|&\s*)?(?:[A-Z]?\d+(?:[.-]\d+)*|"
+               r"note|table|figure|fig\.?|section|sec\.?|clause|paragraph|para\.?|"
+               r"appendix|detail|drawing|dwg\.?|part)\b")
+    return sum(1 + len(re.findall(rf",\s*(?={locator})", part, flags=re.IGNORECASE))
+               for part in re.split(r"[;；]+", str(text)) if part.strip())
+
+
+def number_count(text):
+    text = unicodedata.normalize("NFKC", str(text))
+    text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
+    return len(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", text))
+
+
+def row_rule_findings(rows, row_rules):
+    findings = []
+    for index, row in enumerate(rows, 2):
+        reasons = []
+        document, clause = row["document"].strip(), row["clause"].strip()
+        if not document:
+            reasons.append("document is empty")
+        if not clause:
+            reasons.append("clause is empty")
+        if row_rules.get("one_document_per_row"):
+            documents = [part for part in re.split(r"[;；\n]", document) if part.strip()]
+            if len(documents) > 1:
+                reasons.append(f"{len(documents)} document references exceed the one-document limit")
+        maximum = row_rules.get("max_clauses_per_row")
+        if maximum is not None:
+            clauses = clause_count(clause)
+            if clauses > maximum:
+                reasons.append(f"{clauses} clauses exceed the limit of {maximum}")
+        maximum = row_rules.get("max_numbers_per_row")
+        if maximum is not None:
+            all_text = row.get("_all_text", " ".join(str(value) for key, value in row.items()
+                                                     if not key.startswith("_")))
+            numbers = number_count(all_text)
+            if numbers > maximum:
+                reasons.append(f"{numbers} numbers across the physical row exceed the limit of {maximum}")
+        if reasons:
+            excel_row = row.get("_row", index)
+            findings.append({"id": f"register-row:{excel_row}", "status": "fail", "hard": True,
+                             "detail": f"Register physical row {excel_row}: " + "; ".join(reasons) + "."})
+    return findings
+
+
+def sheet_rows(workbook, sheet, scope_field="applies_to"):
     book = ET.fromstring(workbook.read("xl/workbook.xml"))
     target = next((item.get(REL_ID) for item in book.findall(".//x:sheet", NS)
                    if item.get("name") == sheet), None)
@@ -90,7 +137,7 @@ def sheet_rows(workbook, sheet):
         table = ET.fromstring(workbook.read("xl/sharedStrings.xml"))
         shared = ["".join(node.itertext()) for node in table.findall("x:si", NS)]
     rows = []
-    for row in ET.fromstring(workbook.read(path)).findall(".//x:sheetData/x:row", NS):
+    for index, row in enumerate(ET.fromstring(workbook.read(path)).findall(".//x:sheetData/x:row", NS), 1):
         values = {}
         for cell in row.findall("x:c", NS):
             address = re.match(r"[A-Z]+", cell.get("r", ""))
@@ -102,17 +149,26 @@ def sheet_rows(workbook, sheet):
             if cell.get("t") == "inlineStr":
                 value = "".join(t.text or "" for t in cell.findall(".//x:is//x:t", NS))
             values[address[0]] = value
-        rows.append(values)
-    headers = {value.strip().lower(): key for key, value in (rows[0] if rows else {}).items()}
-    if any(name not in headers for name in COLUMNS):
-        raise ValueError("Register headers missing: " + ", ".join(name for name in COLUMNS if name not in headers))
-    read_columns = (*COLUMNS, "requirement") if "requirement" in headers else COLUMNS
-    return [{name: row.get(headers[name], "") for name in read_columns}
-            for row in rows[1:]]
+        if any(str(value).strip() for value in values.values()):
+            excel_row = row.get("r", str(index))
+            rows.append((int(excel_row) if excel_row.isdigit() else index, values))
+    headers = {value.strip().lower(): key for key, value in (rows[0][1] if rows else {}).items()}
+    scope_field = scope_field.lower()
+    columns = (*BASE_COLUMNS, scope_field)
+    if any(name not in headers for name in columns):
+        raise ValueError("Register headers missing: " + ", ".join(name for name in columns if name not in headers))
+    read_columns = (*columns, "requirement") if "requirement" in headers else columns
+    return [{**{"applies_to" if name == scope_field else name: values.get(headers[name], "")
+                for name in read_columns},
+             "_row": excel_row, "_all_text": " ".join(str(value) for value in values.values())}
+            for excel_row, values in rows[1:]]
 
 
-def compare_rows(rows, requirements, source_root=None):
-    findings = []
+def compare_rows(rows, requirements, source_root=None, row_rules=None):
+    row_rules = row_rules or {}
+    maximum = row_rules.get("max_rows_judged")
+    rows = rows if maximum is None else rows[:maximum]
+    findings = row_rule_findings(rows, row_rules) if row_rules else []
     for req in requirements:
         checks = req.get("checks", [])
         if checks and source_root is not None:
@@ -166,12 +222,12 @@ def main():
                 raise ValueError("invalid workbook member")
             with zipfile.ZipFile(path) as archive:
                 with zipfile.ZipFile(BytesIO(archive.read(str(member)))) as workbook:
-                    rows = sheet_rows(workbook, register["sheet"])
+                    rows = sheet_rows(workbook, register["sheet"], register.get("scope_field") or "applies_to")
         else:
             with zipfile.ZipFile(path) as workbook:
-                rows = sheet_rows(workbook, register["sheet"])
+                rows = sheet_rows(workbook, register["sheet"], register.get("scope_field") or "applies_to")
         source_root = Path(sys.argv[3]).resolve() if len(sys.argv) == 4 else workdir
-        results = compare_rows(rows, register["rows"], source_root)
+        results = compare_rows(rows, register["rows"], source_root, register.get("row_rules"))
     except (ValueError, OSError, KeyError, IndexError, ET.ParseError, zipfile.BadZipFile) as error:
         results = [{"id": "register-readable", "status": "fail", "hard": True,
                     "detail": f"Cannot read the final Register: {error}"}]

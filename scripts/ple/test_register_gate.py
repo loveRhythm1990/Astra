@@ -15,13 +15,15 @@ from register_gate import compare_rows, main, sheet_rows
 from workflow import AgentResult, contract_from, merge_register, register_manifest, run_workflow
 
 
-def workbook_bytes(value='65 kA'):
+def workbook_bytes(value='65 kA', scope_field='applies_to', data_rows=None):
     ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
     rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
     rows = [
-        ['document', 'clause', 'value', 'applies_to', 'requirement'],
-        ['UFC 3-520-01 (2025 Change 1)', '4.10, 4.11', value, '26 20 00, 26-51-00',
-         'Use the rating while both sources operate.'],
+        ['document', 'clause', 'value', scope_field, 'requirement'],
+        *(data_rows if data_rows is not None else [
+            ['UFC 3-520-01 (2025 Change 1)', '4.10, 4.11', value, '26 20 00, 26-51-00',
+             'Use the rating while both sources operate.'],
+        ]),
     ]
     body = ''
     for number, row in enumerate(rows, 1):
@@ -47,6 +49,23 @@ class RegisterGateTest(unittest.TestCase):
 
     def test_matches_revision_clause_value_and_both_sections(self):
         self.assertEqual(compare_rows(self.rows, [self.requirement]), [])
+
+    def test_native_items_scope_column_maps_to_internal_scope(self):
+        with zipfile.ZipFile(BytesIO(workbook_bytes(scope_field='items'))) as book:
+            rows = sheet_rows(book, 'Register', scope_field='items')
+        self.assertEqual(rows[0]['applies_to'], '26 20 00, 26-51-00')
+        self.assertEqual(compare_rows(rows, [self.requirement]), [])
+
+    def test_zip_member_location_recovers_from_workbook_only_manifest(self):
+        plan = contract_from({'artifacts': ['submission.zip'], 'requirements': [
+            {'id': 'engineering', 'source': 'basis.pdf', 'check': 'recompute', 'hard': True},
+        ]}, '/work')
+        manifest = register_manifest({'artifact': 'design_basis.xlsx', 'member': None, 'sheet': 'Register',
+                                      'scope_field': 'items', 'sections': ['26 20 00'],
+                                      'rows': [self.requirement]}, plan, Path('/work'))
+        self.assertEqual(manifest['artifact'], 'submission.zip')
+        self.assertEqual(manifest['member'], 'design_basis.xlsx')
+        self.assertEqual(manifest['scope_field'], 'items')
 
     def test_wrong_scope_revision_clause_or_value_cannot_pass(self):
         for field, value in (
@@ -132,6 +151,99 @@ class RegisterGateTest(unittest.TestCase):
         findings = compare_rows(observed, manifest['rows'])
         self.assertEqual(len(findings), 1)
         self.assertIn('heating', findings[0]['detail'])
+
+    def test_only_preflight_accepts_section_summary_placeholders(self):
+        plan = contract_from({'artifacts': ['submission.zip'], 'requirements': [
+            {'id': 'engineering', 'source': 'basis.pdf', 'check': 'recompute', 'hard': True},
+        ]}, '/work')
+        data = {'artifact': 'submission.zip', 'member': None, 'sheet': 'Register',
+                'sections': [], 'rows': [
+                    {'section': f'26 {index:02d} 00', 'rows': ''} for index in range(12)
+                ]}
+        preflight = register_manifest(data, plan, Path('/work'), allow_section_summaries=True)
+        self.assertEqual(preflight['rows'], [])
+        self.assertEqual(preflight['issues'], [])
+        strict = register_manifest(data, plan, Path('/work'))
+        self.assertEqual(strict['rows'], [])
+        self.assertEqual(len(strict['issues']), 12)
+
+    def test_merge_preserves_row_rules_and_rejects_conflicts(self):
+        plan = contract_from({'artifacts': ['submission.zip'], 'requirements': [
+            {'id': 'engineering', 'source': 'basis.pdf', 'check': 'recompute', 'hard': True},
+        ]}, '/work')
+        location = {'artifact': 'submission.zip', 'member': None, 'sheet': 'Register',
+                    'sections': [], 'rows': []}
+        preflight = register_manifest(dict(location, row_rules={
+            'max_rows_judged': 150, 'max_clauses_per_row': 3,
+        }), plan, Path('/work'))
+        review = register_manifest(dict(location, scope_field='items', row_rules={
+            'max_clauses_per_row': 3, 'one_document_per_row': True,
+        }), plan, Path('/work'))
+        merged = merge_register(preflight, review)
+        self.assertEqual(merged['scope_field'], 'items')
+        self.assertEqual(merged['row_rules'], {
+            'max_rows_judged': 150, 'max_clauses_per_row': 3, 'one_document_per_row': True,
+        })
+        conflict = register_manifest(dict(location, row_rules={'max_rows_judged': 100}),
+                                     plan, Path('/work'))
+        with self.assertRaisesRegex(ValueError, 'max_rows_judged'):
+            merge_register(preflight, conflict)
+
+    def test_judged_window_excludes_late_rows_from_coverage(self):
+        late_row = ['UFC 3-520-01 (2025 Change 1)', '4.11', '65 kA', '26 20 00, 26-51-00',
+                    'Use the rating while both sources operate.']
+        data_rows = [[*late_row[:2], '1 kA', *late_row[3:]] for _ in range(150)] + [late_row]
+        with zipfile.ZipFile(BytesIO(workbook_bytes(data_rows=data_rows))) as book:
+            rows = sheet_rows(book, 'Register')
+        self.assertEqual(rows[-1]['_row'], 152)
+        self.assertEqual(compare_rows(rows, [self.requirement]), [])
+        findings = compare_rows(rows, [self.requirement], row_rules={'max_rows_judged': 150})
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(finding['status'] == 'fail' for finding in findings))
+
+    def test_physical_row_rejects_multiple_documents_and_joined_clauses_once(self):
+        data_rows = [['Basis A; Basis B', '4.1, 4.2; Note 3', 'rating', 'scope', 'condition']]
+        with zipfile.ZipFile(BytesIO(workbook_bytes(data_rows=data_rows))) as book:
+            rows = sheet_rows(book, 'Register')
+        findings = compare_rows(rows, [], row_rules={
+            'one_document_per_row': True, 'max_clauses_per_row': 2,
+        })
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]['id'], 'register-row:2')
+        self.assertIn('2 document references', findings[0]['detail'])
+        self.assertIn('3 clauses', findings[0]['detail'])
+
+    def test_number_limit_covers_every_cell_in_the_physical_row(self):
+        data_rows = [['Basis', 'Clause', '1', '2', '3 4']]
+        with zipfile.ZipFile(BytesIO(workbook_bytes(data_rows=data_rows))) as book:
+            rows = sheet_rows(book, 'Register')
+        findings = compare_rows(rows, [], row_rules={'max_numbers_per_row': 3})
+        self.assertEqual(len(findings), 1)
+        self.assertIn('4 numbers across the physical row', findings[0]['detail'])
+        self.assertEqual(compare_rows(rows, [], row_rules={'max_numbers_per_row': 4}), [])
+
+    def test_clause_limit_does_not_split_ordinary_prose_commas(self):
+        data_rows = [
+            ['Basis', 'Use 4.1, then apply the general rule, where required', 'ok', 'scope', 'note'],
+            ['Basis', '4.1, 4.2, and Note 3', 'ok', 'scope', 'note'],
+        ]
+        with zipfile.ZipFile(BytesIO(workbook_bytes(data_rows=data_rows))) as book:
+            rows = sheet_rows(book, 'Register')
+        self.assertEqual(compare_rows(rows[:1], [], row_rules={'max_clauses_per_row': 1}), [])
+        findings = compare_rows(rows[1:], [], row_rules={'max_clauses_per_row': 2})
+        self.assertEqual(len(findings), 1)
+        self.assertIn('3 clauses', findings[0]['detail'])
+
+    def test_empty_source_fields_fail_only_when_row_rules_are_enabled(self):
+        data_rows = [['', '', 'value', 'scope', 'requirement']]
+        with zipfile.ZipFile(BytesIO(workbook_bytes(data_rows=data_rows))) as book:
+            rows = sheet_rows(book, 'Register')
+        self.assertEqual(compare_rows(rows, []), [])
+        findings = compare_rows(rows, [], row_rules={'one_document_per_row': True})
+        self.assertEqual(len(findings), 1)
+        self.assertIn('document is empty', findings[0]['detail'])
+        self.assertIn('clause is empty', findings[0]['detail'])
+
 
 class RegisterWorkflowTest(unittest.IsolatedAsyncioTestCase):
     async def test_source_snapshot_precedes_delivery_and_controls_final_verification(self):

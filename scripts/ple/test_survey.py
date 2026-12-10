@@ -82,28 +82,36 @@ class SurveyValidationTest(unittest.TestCase):
 
     def test_authority_preserves_current_documents_and_conflict_summary(self):
         summary = authority_from(self.authority, '/work')
-        self.assertEqual(summary, {'current': {'design basis'}, 'documents': 2, 'conflicts': 1})
+        self.assertEqual(summary, {'current': {'design basis'}, 'documents': 2, 'conflicts': 1, 'warnings': []})
+
+    def test_authority_keeps_task_extensions_and_downgrades_reference_warnings(self):
+        extended = copy.deepcopy(self.authority)
+        extended['extensions'] = {'task:division-26/v1': {'register': {'scope_field': 'items'},
+                                                          'derived': {'sources': ['D001', 'D002']}}}
+        self.assertEqual(authority_from(extended, '/work')['warnings'], [])
+        for mutate in (
+            lambda data: data['documents'][1].pop('superseded_by'),
+            lambda data: data['documents'][1].update(superseded_by='Unknown Basis'),
+            lambda data: data['authoritative'].update(parameters='the latest design basis and its addenda'),
+        ):
+            with self.subTest(mutate=mutate):
+                data = copy.deepcopy(extended)
+                mutate(data)
+                summary = authority_from(data, '/work')
+                self.assertEqual(summary['current'], {'design basis'})
+                self.assertTrue(summary['warnings'])
 
     def test_authority_rejects_unsupported_status_and_duplicate_documents(self):
         cases = []
         unsupported = copy.deepcopy(self.authority)
         unsupported['documents'][1].pop('evidence')
         cases.append(unsupported)
-        no_replacement = copy.deepcopy(self.authority)
-        no_replacement['documents'][1].pop('superseded_by')
-        cases.append(no_replacement)
         bad_status = copy.deepcopy(self.authority)
         bad_status['documents'][0]['status'] = 'latest'
         cases.append(bad_status)
         wrong_type = copy.deepcopy(self.authority)
         wrong_type['documents'][0]['status'] = ['current']
         cases.append(wrong_type)
-        stale_authority = copy.deepcopy(self.authority)
-        stale_authority['authoritative']['parameters'] = 'Old Basis'
-        cases.append(stale_authority)
-        dangling_replacement = copy.deepcopy(self.authority)
-        dangling_replacement['documents'][1]['superseded_by'] = 'Unknown Basis'
-        cases.append(dangling_replacement)
         duplicate = copy.deepcopy(self.authority)
         duplicate['documents'].append({'document': 'design   basis', 'path': 'copy.txt', 'status': 'current'})
         cases.append(duplicate)
@@ -150,7 +158,8 @@ class SurveyWorkflowTest(unittest.IsolatedAsyncioTestCase):
                 return AgentResult('completed', 'Delivery written.')
 
             result = await run_workflow(WorkspaceSession(root, 'submission.zip'), agent)
-            self.assertEqual(phases, ['preflight', 'survey', 'baseline', 'quality', 'prepare_checks', 'repair'])
+            self.assertEqual(phases, ['preflight', 'survey', 'baseline', 'quality', 'prepare_checks',
+                                      'repair_metadata', 'repair_metadata'])
             state, = root.glob('.astra-ple-*')
             findings = json.loads((state / 'verification.json').read_text())
             self.assertEqual({finding['id'] for finding in findings}, {'survey-files', 'survey-authority'})

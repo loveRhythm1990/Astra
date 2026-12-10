@@ -216,19 +216,30 @@ def main():
             threading.Thread(target=model.serve_forever, daemon=True).start()
             os.environ.update(MODEL_NAME="workflow-smoke", MODEL_API_KEY="local-only",
                               MODEL_BASE_URL=f"http://127.0.0.1:{model.server_port}/v1",
-                              ASTRA_PLE_TRACE_DIR=trace, ASTRA_PLE_WORKFLOW="1")
+                              ASTRA_PLE_TRACE_DIR=trace, ASTRA_PLE_TRACE_LEVEL="INFO", ASTRA_PLE_WORKFLOW="1")
             os.environ.setdefault("ASTRA_PLE_BIN", str(Path(__file__).resolve().parents[2] / "target/debug/astra-ple"))
             try:
                 asyncio.run(exercise(solve, container, 160, expect_rollback=args.corrupt_repair,
                                      expect_recovery=args.missing_preflight))
             finally:
                 model.shutdown()
-            traces = sorted(path.name.rsplit("-", 1)[1] for path in Path(trace).glob("*.jsonl"))
-            expected_traces = ["baseline.jsonl", "preflight.jsonl", "prepare_checks.jsonl",
-                               "quality.jsonl", "repair.jsonl", "survey.jsonl"]
+            run_dirs = [path for path in Path(trace).iterdir() if path.is_dir()]
+            assert len(run_dirs) == 1, run_dirs
+            assert re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d{2})?", run_dirs[0].name)
+            task_dir = run_dirs[0] / "workflow-smoke"
+            phase_paths = sorted((task_dir / "phases").glob("*.jsonl"))
+            traces = {re.sub(r"^\d+-", "", path.name) for path in phase_paths}
+            expected_traces = {"baseline.jsonl", "preflight.jsonl", "prepare_checks.jsonl",
+                               "quality.jsonl", "repair.jsonl", "survey.jsonl"}
             if not args.corrupt_repair:
-                expected_traces.append("optimize.jsonl")
-            assert traces == sorted(expected_traces), traces
+                expected_traces.add("optimize.jsonl")
+            assert traces == expected_traces, traces
+            event_records = [json.loads(line) for line in (task_dir / "events.jsonl").read_text().splitlines()]
+            assert event_records and all(record["level"] in {"INFO", "WARN", "ERROR"} for record in event_records)
+            assert any(record["event"] == "repair.iteration_finished" for record in event_records)
+            summary = json.loads((task_dir / "summary.json").read_text())
+            assert summary["status"] == "completed" and summary["phase_files"] == [path.name for path in phase_paths]
+            assert not any(path.name.startswith("run-") for path in Path(trace).iterdir())
         verified = docker("exec", "-w", "/tmp/project", container, "python3", "-c", VERIFY_PACKAGE)
         expected = "fail" if args.corrupt_repair else "pass"
         assert verified.returncode == 0, "final ZIP failed the external fixture schema check"
