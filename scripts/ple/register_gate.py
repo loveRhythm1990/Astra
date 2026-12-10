@@ -86,7 +86,7 @@ def clause_count(text):
 def number_count(text):
     text = unicodedata.normalize("NFKC", str(text))
     text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
-    return len(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", text))
+    return len(re.findall(r"(?<![\w.])(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?![\d.])", text))
 
 
 def row_rule_findings(rows, row_rules):
@@ -148,7 +148,7 @@ def sheet_rows(workbook, sheet, scope_field="applies_to"):
                 value = shared[int(value)]
             if cell.get("t") == "inlineStr":
                 value = "".join(t.text or "" for t in cell.findall(".//x:is//x:t", NS))
-            values[address[0]] = value
+            values[address.group()] = value
         if any(str(value).strip() for value in values.values()):
             excel_row = row.get("r", str(index))
             rows.append((int(excel_row) if excel_row.isdigit() else index, values))

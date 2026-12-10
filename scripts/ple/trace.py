@@ -28,7 +28,6 @@ class RunTrace:
         self.level = level
         self.run_id = f"run-{secrets.token_hex(8)}"
         self.started = datetime.now().astimezone()
-        self._tasks = {}
         self._lock = threading.Lock()
 
     @classmethod
@@ -54,16 +53,22 @@ class RunTrace:
     def task(self, task_id):
         name = safe_name(task_id)
         with self._lock:
-            if name not in self._tasks:
-                self._tasks[name] = TaskTrace(self, name)
-            return self._tasks[name]
+            for index in range(1, 1000):
+                suffix = "" if index == 1 else f"_{index:02d}"
+                directory = self.directory / f"{name}{suffix}"
+                try:
+                    directory.mkdir(mode=0o700)
+                except FileExistsError:
+                    continue
+                return TaskTrace(self, name, directory)
+        raise FileExistsError("could not allocate a unique task trace directory")
 
 
 class TaskTrace:
-    def __init__(self, run, task_id):
+    def __init__(self, run, task_id, directory):
         self.run = run
         self.task_id = task_id
-        self.directory = run.directory / task_id
+        self.directory = directory
         self.phases = self.directory / "phases"
         self.phases.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.events = self.directory / "events.jsonl"

@@ -1,5 +1,6 @@
 """Run the shared delivery workflow with Astra's PLE execution host."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -90,6 +91,9 @@ async def solve(session):
         status = "completed"
         try:
             return await execute()
+        except (asyncio.CancelledError, taskbridge.Cancelled):
+            status = "cancelled"
+            raise
         except Exception as error:
             status = "error"
             if trace:
@@ -98,7 +102,7 @@ async def solve(session):
             raise
         finally:
             if trace:
-                trace.finish(status)
+                trace.finish("cancelled" if session.cancelled.is_set() else status)
 
 
 if __name__ == "__main__":

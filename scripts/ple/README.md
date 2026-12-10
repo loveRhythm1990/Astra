@@ -46,12 +46,15 @@ The stages implement the full single-task delivery loop:
    metadata failures to `repair_metadata`, checker failures to `repair_checks`, and actual
    delivery failures to `repair`; a delivery edit cannot clear an invalid checker. Every repair
    reruns the same frozen checks. The loop permits six safety-bounded iterations, stops after
-   two unchanged finding sets, and gives metadata at most two attempts. Soft authority-reference
+   two unchanged finding sets for delivery repair, and gives metadata at most two attempts.
+   Unresolved metadata still blocks final verification, while separately identified delivery
+   defects can be repaired after the metadata attempts. Soft authority-reference
    warnings remain visible without triggering delivery edits.
 7. **Optimize** starts when local verification has no blocking findings for a task with one
    published artifact. The agent writes a separate candidate. The same checks reopen it against
-   the original project inputs. A successful, verified candidate replaces the published artifact
-   atomically; non-blocking authority warnings do not prevent optimization.
+   the original project inputs. Before atomic replacement, the harness checks that the candidate
+   still has the digest captured before verification. Non-blocking authority warnings do not
+   prevent optimization.
 
 The orchestrator checks artifact existence, non-empty content and container readability,
 then sends failures and unknowns to the repair stage that owns them. Each iteration and the
@@ -190,7 +193,8 @@ Leave tracing unset for the competition test set. Each serve process creates one
 run/task identity, sequence, elapsed time, `DEBUG`/`INFO`/`WARN`/`ERROR` level, event name,
 message, optional phase/iteration/action, and structured aggregate data. `INFO` is the default;
 `DEBUG` adds routine checkpoints and verification starts, while `WARN` and `ERROR` highlight
-failed checks, exhausted repair paths and publishing problems. `summary.json` records final
+failed checks, exhausted repair paths and publishing problems. Sessions with the same directory
+name get separate attempt folders. `summary.json` records final
 status, per-level event counts and raw phase files.
 
 The numbered `phases/*.jsonl` files retain the detailed model and tool history: submitted model

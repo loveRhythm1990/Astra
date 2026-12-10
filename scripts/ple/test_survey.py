@@ -167,7 +167,8 @@ class SurveyWorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('2 checks failed or remain unverified', result)
 
     async def test_optimization_only_publishes_a_validated_candidate(self):
-        for variant in ('pass', 'damaged', 'regression', 'stopped', 'cancelled', 'absolute-check', 'published-changed'):
+        for variant in ('pass', 'damaged', 'regression', 'stopped', 'cancelled', 'absolute-check',
+                        'published-changed', 'published-directory', 'changed-after-check'):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as workspace:
                 await self.exercise_optimization(Path(workspace), variant)
 
@@ -185,6 +186,18 @@ class SurveyWorkflowTest(unittest.IsolatedAsyncioTestCase):
         def write_package(path, value):
             with zipfile.ZipFile(path, 'w') as archive:
                 archive.writestr('answer.json', json.dumps(value))
+
+        if variant == 'changed-after-check':
+            execute = session.exec
+
+            async def change_candidate_after_check(command, timeout_sec):
+                result = await execute(command, timeout_sec)
+                if '/validated-candidate &&' in command and 'sys.addaudithook' in command:
+                    state, = root.glob('.astra-ple-*')
+                    write_package(state / 'validated-candidate' / name, 2)
+                return result
+
+            session.exec = change_candidate_after_check
 
         async def agent(phase, _prompt, _reserve):
             state, = root.glob('.astra-ple-*')
@@ -221,6 +234,9 @@ print(json.dumps([{{'id': 'minimum', 'status': 'pass' if value >= minimum else '
                     write_package(candidate, 9)
                 if variant == 'published-changed':
                     published.write_text('published file was changed outside staging')
+                if variant == 'published-directory':
+                    published.unlink()
+                    published.mkdir()
                 if variant == 'cancelled':
                     session.cancelled.set()
                 if variant == 'stopped':

@@ -11,11 +11,11 @@ from unittest.mock import patch
 from xml.sax.saxutils import escape
 import zipfile
 
-from register_gate import compare_rows, main, sheet_rows
+from register_gate import compare_rows, main, number_count, sheet_rows
 from workflow import AgentResult, contract_from, merge_register, register_manifest, run_workflow
 
 
-def workbook_bytes(value='65 kA', scope_field='applies_to', data_rows=None):
+def workbook_bytes(value='65 kA', scope_field='applies_to', data_rows=None, columns='ABCDE'):
     ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
     rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
     rows = [
@@ -29,7 +29,7 @@ def workbook_bytes(value='65 kA', scope_field='applies_to', data_rows=None):
     for number, row in enumerate(rows, 1):
         body += '<row>' + ''.join(
             f'<c r="{col}{number}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
-            for col, value in zip('ABCDE', row)
+            for col, value in zip(columns, row)
         ) + '</row>'
     output = BytesIO()
     with zipfile.ZipFile(output, 'w') as book:
@@ -49,6 +49,15 @@ class RegisterGateTest(unittest.TestCase):
 
     def test_matches_revision_clause_value_and_both_sections(self):
         self.assertEqual(compare_rows(self.rows, [self.requirement]), [])
+
+    def test_multi_letter_columns_do_not_overwrite_other_cells(self):
+        with zipfile.ZipFile(BytesIO(workbook_bytes(columns=('A', 'B', 'C', 'D', 'AA')))) as book:
+            rows = sheet_rows(book, 'Register')
+        self.assertEqual(compare_rows(rows, [self.requirement]), [])
+        self.assertIn('Use the rating', rows[0]['requirement'])
+
+    def test_number_count_includes_quantities_with_attached_units(self):
+        self.assertEqual(number_count('AISC360 — 1,200kN, .75in, 1.2e3psi'), 3)
 
     def test_native_items_scope_column_maps_to_internal_scope(self):
         with zipfile.ZipFile(BytesIO(workbook_bytes(scope_field='items'))) as book:

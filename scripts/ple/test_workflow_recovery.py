@@ -193,6 +193,12 @@ class RecoveryWorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([finding['id'] for finding in findings], ['survey-authority-reference-0'])
 
     async def test_metadata_repair_refreshes_the_verification_handoff(self):
+        await self.exercise_metadata_repair(recover_metadata=True)
+
+    async def test_exhausted_metadata_repair_does_not_starve_delivery_repair(self):
+        await self.exercise_metadata_repair(recover_metadata=False)
+
+    async def exercise_metadata_repair(self, recover_metadata):
         with tempfile.TemporaryDirectory() as workspace:
             root = Path(workspace)
             (root / 'basis.txt').write_text('The required value is 2.')
@@ -214,21 +220,31 @@ class RecoveryWorkflowTest(unittest.IsolatedAsyncioTestCase):
                     (state / 'authority.json').write_text(json.dumps({'documents': [
                         {'document': 'Missing', 'path': 'missing.txt', 'status': 'current'},
                     ]}))
-                elif phase == 'repair_metadata':
+                elif phase == 'repair_metadata' and recover_metadata:
                     write_metadata(state, root)
                 elif phase == 'baseline':
-                    write_package(root, 2)
+                    write_package(root, 2 if recover_metadata else 1)
                 elif phase == 'prepare_checks':
                     (state / 'checks.py').write_text(CHECK_PROGRAM)
+                elif phase == 'repair':
+                    write_package(root, 2)
                 return AgentResult('completed', 'Fixture completed.')
 
             result = await run_workflow(WorkspaceSession(root), agent)
-            self.assertEqual(phases.count('repair_metadata'), 1)
-            self.assertNotIn('repair', phases)
-            self.assertIn('optimize', phases)
             state, = root.glob('.astra-ple-*')
-            self.assertEqual(json.loads((state / 'verification.json').read_text()), [])
-            self.assertIn('all checks in the task contract passed', result)
+            findings = json.loads((state / 'verification.json').read_text())
+            self.assertEqual(package_value(root), 2)
+            if recover_metadata:
+                self.assertEqual(phases.count('repair_metadata'), 1)
+                self.assertNotIn('repair', phases)
+                self.assertIn('optimize', phases)
+                self.assertEqual(findings, [])
+                self.assertIn('all checks in the task contract passed', result)
+            else:
+                self.assertEqual(phases.count('repair_metadata'), 2)
+                self.assertEqual(phases.count('repair'), 1)
+                self.assertNotIn('optimize', phases)
+                self.assertEqual({item['id'] for item in findings}, {'survey-authority', 'survey-files'})
 
     async def test_new_soft_failure_restores_delivery_and_calibrates_final_status(self):
         with tempfile.TemporaryDirectory() as workspace:

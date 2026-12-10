@@ -113,7 +113,8 @@ else:
 
 
 OPTIMIZE_ARTIFACT = '''
-import filecmp
+import hashlib
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -131,17 +132,34 @@ verified = validation / name
 if not scratch.is_relative_to(root) or not published.parent.resolve().is_relative_to(root):
     raise ValueError('artifact outside workspace')
 
+
+def fingerprint(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def regular_in(path, directory):
+    return (directory.resolve().is_relative_to(scratch) and not directory.is_symlink()
+            and not path.is_symlink() and path.resolve().is_relative_to(directory)
+            and path.is_file())
+
+
 if operation == 'stage':
     if published.is_symlink() or not published.is_file():
         raise ValueError('published artifact must be a regular file')
     staged.parent.mkdir(parents=True)
     shutil.copyfile(published, saved)
     shutil.copyfile(saved, staged)
+    result = fingerprint(saved)
 elif operation == 'mirror':
-    if staged.is_symlink() or not staged.resolve().is_relative_to(candidate) or not staged.is_file():
+    if not regular_in(staged, candidate):
         raise ValueError('candidate must be a regular file inside the staging directory')
     # Build a separate view so candidate working files cannot replace the original inputs to the checks.
-    verified.parent.mkdir(parents=True)
+    validation.mkdir()
+    verified.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(staged, verified)
     source_dir, candidate_dir = root, validation
     for part in name.parts:
@@ -151,25 +169,33 @@ elif operation == 'mirror':
                 target.symlink_to(sibling)
         source_dir /= part
         candidate_dir /= part
+    result = fingerprint(verified)
 elif operation == 'restore' or operation == 'promote':
-    unchanged = published.is_file() and not published.is_symlink() and filecmp.cmp(published, saved, shallow=False)
+    checkpoint, expected = sys.argv[4:6]
+    unchanged = (published.is_file() and not published.is_symlink()
+                 and fingerprint(published) == checkpoint)
     if not unchanged:
+        if not regular_in(saved, scratch) or fingerprint(saved) != checkpoint:
+            raise ValueError('published checkpoint no longer matches its original contents')
         published.parent.mkdir(parents=True, exist_ok=True)
         restored = scratch / 'restored-artifact'
         shutil.copyfile(saved, restored)
+        if published.is_dir() and not published.is_symlink():
+            published.replace(scratch / 'unexpected-artifact-directory')
         restored.replace(published)
-        print('false')
+        print(json.dumps('restored'))
         sys.exit()
     if operation == 'promote':
-        if verified.is_symlink() or not verified.is_file():
-            raise ValueError('verified candidate must be a regular file')
-        if filecmp.cmp(published, verified, shallow=False):
-            print('false')
+        if not regular_in(verified, validation) or fingerprint(verified) != expected:
+            raise ValueError('candidate changed after independent verification started')
+        if expected != checkpoint:
+            verified.replace(published)
+            print(json.dumps('promoted'))
             sys.exit()
-        verified.replace(published)
+    result = 'unchanged'
 else:
     raise ValueError('unknown optimization operation')
-print('true')
+print(json.dumps(result))
 '''
 
 
@@ -493,17 +519,20 @@ def merge_register(preflight, independent):
 
 
 def check_results(data, ids):
-    if not isinstance(data, list) or len(data) != len(ids):
-        raise ValueError("expected one result per requirement")
+    if not isinstance(data, list):
+        raise ValueError("expected a list of check results")
     by_id = {}
     for item in data:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             raise ValueError("invalid check result")
         name, status, detail = item["id"], item.get("status"), item.get("detail")
-        if (name not in ids or name in by_id or status not in ("pass", "fail", "unknown")
+        if (name in by_id or status not in ("pass", "fail", "unknown")
                 or not isinstance(detail, str) or not detail.strip()):
             raise ValueError("invalid or duplicate check result")
         by_id[name] = {"id": name, "status": status, "detail": detail[:1000]}
+    if by_id.keys() != ids:
+        missing, unexpected = ids - by_id.keys(), by_id.keys() - ids
+        raise ValueError(f"check ID coverage: {len(missing)} missing, {len(unexpected)} unexpected")
     return [result for result in by_id.values() if result["status"] != "pass"]
 
 
@@ -546,22 +575,26 @@ async def frozen_checks(session, plan, script, script_path, register, register_i
 import base64, json, os, sys
 from pathlib import Path
 
-_, encoded, path, original = sys.argv
-if original != '[]':
-    published = {Path(name).resolve() for name in json.loads(original)}
+_, encoded, path, artifacts, original = sys.argv
+checked = {Path(name).resolve() for name in json.loads(artifacts)}
+published = {Path(name).resolve() for name in json.loads(original)}
 
-    def read_candidate(event, args):
-        if event == 'open' and isinstance(args[0], (str, bytes)):
-            if Path(os.fsdecode(args[0])).resolve() in published:
-                raise PermissionError('the checker must reopen the staged artifact')
+def read_only_artifacts(event, args):
+    if event == 'open' and isinstance(args[0], (str, bytes)):
+        target = Path(os.fsdecode(args[0])).resolve()
+        if target in published:
+            raise PermissionError('the checker must reopen the staged artifact')
+        if target in checked and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+            raise PermissionError('the checker must open deliverables read-only')
 
-    sys.addaudithook(read_candidate)
+sys.addaudithook(read_only_artifacts)
 sys.argv = [path]
 exec(compile(base64.b64decode(encoded), path, 'exec'), {'__name__': '__main__', '__file__': path})
 '''
         published = [str(project / name) for name in plan.artifacts] if candidate else []
         try:
-            result = await task_json(session, python_command(runner, script, script_path, json.dumps(published)),
+            result = await task_json(session, python_command(runner, script, script_path,
+                                                            json.dumps(plan.artifacts), json.dumps(published)),
                                      timeout=90, workdir=candidate)
             findings.extend(dict(check, hard=check["id"] in plan.hard_ids)
                             for check in check_results(result, plan.ids))
@@ -1035,11 +1068,7 @@ The harness will rerun the repaired checker against the unchanged delivery.""",
         metadata_ids = core_metadata & {item["id"] for item in before}
         checker_invalid = any(item["id"] == "checks" for item in blocking_findings(before))
 
-        if metadata_ids:
-            if metadata_attempts >= 2:
-                emit("ERROR", "metadata.repair_exhausted", "Core survey metadata remains invalid after two repairs",
-                     phase="repair_metadata", iteration=iteration, action="keep_delivery_unverified")
-                break
+        if metadata_ids and metadata_attempts < 2:
             metadata_attempts += 1
             route = "repair_metadata"
             checkpoint = await save_checkpoint(phase=route, iteration=iteration)
@@ -1059,7 +1088,7 @@ The harness will revalidate both files after this phase.""", 0.09, iteration=ite
             emit("ERROR", "repair.blocked_by_checker", "Delivery repair stopped because the checker is invalid",
                  phase="repair", iteration=iteration, action="inspect_checker_findings")
             break
-        else:
+        elif any(item["id"] not in core_metadata for item in blocking_findings(before)):
             repair_attempts += 1
             route = "repair"
             checkpoint = False
@@ -1078,6 +1107,8 @@ reported failure without regressing checks that already passed.
 Summarize the files actually written and mention any unresolved findings.""", 0.08, iteration=iteration)
             if repaired:
                 final_text = repaired
+        else:
+            break
 
         if session.cancelled.is_set():
             break
@@ -1093,7 +1124,14 @@ Summarize the files actually written and mention any unresolved findings.""", 0.
                     final_text = "Restored the pre-repair delivery after a check regressed."
                     findings = await verify(iteration=iteration)
 
-        if finding_signature(findings) == finding_signature(before):
+        if route == "repair_metadata" and metadata_attempts == 2:
+            # Exhausting one repair owner must not spend the no-progress budget
+            # of an independent delivery repair. Metadata issues stay blocking.
+            no_progress = 0
+            if core_metadata & {item["id"] for item in findings}:
+                emit("ERROR", "metadata.repair_exhausted", "Core survey metadata remains invalid after two repairs",
+                     phase=route, iteration=iteration, action="keep_delivery_unverified")
+        elif finding_signature(findings) == finding_signature(before):
             no_progress += 1
         else:
             no_progress = 0
@@ -1119,39 +1157,49 @@ Summarize the files actually written and mention any unresolved findings.""", 0.
         name, = plan.artifacts
         candidate = f"{state}/candidate"
 
-        async def candidate_operation(operation):
-            return await task_json(session, python_command(OPTIMIZE_ARTIFACT, state, name, operation)) is True
+        checkpoint = None
+
+        async def candidate_operation(operation, *arguments):
+            return await task_json(session, python_command(OPTIMIZE_ARTIFACT, state, name, operation, *arguments))
 
         if final_text:
             session.final_message = final_text
         try:
-            if await candidate_operation("stage"):
-                optimized = await stage("optimize", f"""The published artifact passed independent verification.
+            checkpoint = await candidate_operation("stage")
+            optimized = await stage("optimize", f"""The published artifact passed independent verification.
 Read {contract} and use {candidate}/{name} as the candidate. If the brief gives a scored objective,
 evaluate alternatives against it while preserving verified requirements. Write any improved artifact
 only to {candidate}/{name}. Keep the published artifact and original records read-only. Summarize any
 improvement and its objective value. When no viable improvement exists, keep the candidate unchanged.""", 0.04)
-                if session.cancelled.is_set():
-                    return final_text or "Evaluation stopped during optimization."
-                mirrored = bool(optimized) and await candidate_operation("mirror")
-                candidate_findings = await verify(f"{state}/validated-candidate") if mirrored else []
-                candidate_passed = mirrored and not blocking_findings(candidate_findings)
-                if candidate_passed and await candidate_operation("promote"):
-                    final_text = optimized
-                    findings = candidate_findings
-                    emit("INFO", "candidate.promoted", "Promoted the independently verified candidate",
-                         phase="optimize", data=finding_counts(candidate_findings))
-                    await session.log("workflow optimize: promoted the independently verified candidate")
-                else:
-                    await candidate_operation("restore")
-                    emit("WARN", "candidate.rejected", "Retained the verified published delivery",
-                         phase="optimize", data={"mirrored": mirrored, **finding_counts(candidate_findings)},
-                         action="preserve_published_delivery")
-                    await session.log("workflow optimize: retained the verified delivery")
+            if session.cancelled.is_set():
+                return final_text or "Evaluation stopped during optimization."
+            candidate_digest = await candidate_operation("mirror") if optimized else None
+            changed = bool(candidate_digest and candidate_digest != checkpoint)
+            candidate_findings = await verify(f"{state}/validated-candidate") if changed else []
+            if changed and not blocking_findings(candidate_findings):
+                result = await candidate_operation("promote", checkpoint, candidate_digest)
+            else:
+                result = await candidate_operation("restore", checkpoint, "")
+            if result == "promoted":
+                final_text = optimized
+                findings = candidate_findings
+                emit("INFO", "candidate.promoted", "Promoted the independently verified candidate",
+                     phase="optimize", data=finding_counts(candidate_findings))
+                await session.log("workflow optimize: promoted the independently verified candidate")
+            else:
+                if result == "restored":
+                    findings = await verify()
+                emit("WARN", "candidate.rejected", "Retained the verified published delivery",
+                     phase="optimize", data={"mirrored": bool(candidate_digest), **finding_counts(candidate_findings)},
+                     action="preserve_published_delivery")
+                await session.log("workflow optimize: retained the verified delivery")
         except (ValueError, taskbridge.TaskError) as error:
             try:
-                await candidate_operation("restore")
+                if checkpoint and await candidate_operation("restore", checkpoint, "") == "restored":
+                    findings = await verify()
             except (ValueError, taskbridge.TaskError):
+                findings.append({"id": "optimization-checkpoint", "status": "unknown", "hard": True,
+                                 "detail": "Could not confirm or restore the verified delivery after optimization."})
                 await session.log("workflow optimize: could not confirm the published checkpoint")
             emit("ERROR", "candidate.verification_failed", "Could not verify or publish the candidate",
                  phase="optimize", data={"error": str(error)[:300]}, action="preserve_published_delivery")

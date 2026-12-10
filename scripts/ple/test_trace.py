@@ -1,11 +1,16 @@
 """Offline tests for timestamped, levelled JSONL run traces."""
 
+import asyncio
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
+import serve
 from trace import RunTrace
 
 
@@ -54,6 +59,39 @@ class RunTraceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workspace:
             with self.assertRaises(ValueError):
                 RunTrace.create(workspace, 'VERBOSE')
+
+    def test_retries_and_sanitized_name_collisions_keep_separate_histories(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            run = RunTrace.create(workspace, 'INFO')
+            first = run.task('task/a')
+            first.phase_file('preflight').touch()
+            first.finish('cancelled')
+            second = run.task('task-a')
+            retry = run.task('task/a')
+            for task in (second, retry):
+                self.assertEqual(task.phase_file('preflight').name, '001-preflight.jsonl')
+            self.assertEqual(len({first.directory, second.directory, retry.directory}), 3)
+            self.assertEqual(json.loads((first.directory / 'summary.json').read_text())['status'], 'cancelled')
+
+
+class TraceCancellationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_transport_and_coroutine_cancellation_are_recorded_as_cancelled(self):
+        errors = (serve.taskbridge.Cancelled, asyncio.CancelledError)
+        with tempfile.TemporaryDirectory() as workspace:
+            run = RunTrace.create(workspace, 'INFO')
+            for error in errors:
+                with self.subTest(error=error):
+                    trace = run.task('task')
+                    session = SimpleNamespace(cancelled=asyncio.Event())
+                    with (patch.dict('os.environ', {'MODEL_NAME': 'fixture', 'ASTRA_PLE_BIN': sys.executable,
+                                                    'ASTRA_PLE_WORKFLOW': '1'}),
+                          patch.object(serve, 'task_trace', return_value=trace),
+                          patch.object(serve.taskbridge, 'Relay'),
+                          patch.object(serve, 'run_workflow', AsyncMock(side_effect=error))):
+                        with self.assertRaises(error):
+                            await serve.solve(session)
+                    summary = json.loads((trace.directory / 'summary.json').read_text())
+                    self.assertEqual(summary['status'], 'cancelled')
 
 
 if __name__ == '__main__':
