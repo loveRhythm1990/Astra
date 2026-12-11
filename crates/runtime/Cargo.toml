@@ -4,9 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+default-run = "astra-server"
 
 [features]
 default = ["harness"]
+# Opt-in process for local Physical-Engineering's Last Exam trials.
+ple-host = []
 # Enables deterministic provider and edge-callback controls for full-stack tests.
 e2e-hooks = ["astra-services/e2e-hooks"]
 # Run the frozen MOI consumer separately from generic database integration.
@@ -30,6 +33,11 @@ required-features = ["e2e-hooks"]
 [[bin]]
 name = "astra-server"
 path = "src/main.rs"
+
+[[bin]]
+name = "astra-ple"
+path = "src/bin/astra-ple.rs"
+required-features = ["ple-host"]
 
 [[test]]
 name = "moi_fresh_astra"
