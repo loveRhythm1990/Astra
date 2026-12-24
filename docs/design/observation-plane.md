@@ -351,7 +351,7 @@ Neither adds a row, an edge, a detail or a session event count.
 | `error_kind`, `error_message` | Typed `ErrorKind` (snake_case) and the producer error (at most 500 characters). The message is stored only with bodies enabled and is cleared with them. |
 | `arguments` | Credential-redacted arguments recorded in the journal. |
 | `result` | Governed result delivered to the model, not a raw executor payload. |
-| `*_status` | `available`, `truncated` (prefix of `TOOL_CALL_DETAIL_BODY_MAX_BYTES`, 256 KiB), `artifact` (out-of-line result), `disabled` (body capture off), `expired` (cleared by retention), `not_captured` or `not_applicable`. The body is non-NULL only for `available` and `truncated`. |
+| `*_status` | `available`, `truncated` (prefix of `TRACE_BODY_MAX_BYTES`, 256 KiB), `artifact` (out-of-line result), `disabled` (body capture off), `expired` (cleared by retention), `not_captured` or `not_applicable`. The body is non-NULL only for `available` and `truncated`. |
 | `*_bytes` | Original UTF-8 length when known; NULL when not captured. |
 | `batch_id`, `dispatched_in_parallel` | Scheduler batch facts; NULL when execution did not start. |
 | `body_captured_at` | Database time the bodies were stored; NULL when none were stored or after retention cleared them. |
@@ -411,6 +411,83 @@ JOIN agent_tool_call_details d
  AND d.event_id = e.event_id
 WHERE e.user_id = ? AND r.status = 'completed' AND d.failure_stage IS NOT NULL
 GROUP BY d.failure_stage;
+```
+
+### Server model invocations, `agent_model_call_details` and `agent_model_attempts`
+
+Every logical Server model request leaves one `model_invocation` row in
+`agent_events`, one `agent_model_call_details` row with the same
+`(user_id, event_id)`, and one `agent_model_attempts` row per physical
+provider request keyed by `(user_id, invocation_event_id, attempt_index)`.
+A logical request is one `(Run, operation, turn, round, logical_attempt)`;
+`logical_attempt` increases for an output-cap continuation or another request
+the host issues within the same round. The physical attempts are the HTTP
+retries inside that request (at most `LLM_MAX_RETRIES + 1`). A Run that MOI
+resubmits is a new Run and gets its own invocations.
+
+The host records the invocation after the provider call stops, including a
+failure or cancellation, and the turn buffer enqueues it at once. The event id
+is derived from the session and those coordinates, so a replay adds no row.
+Invocation events are Critical for ingestion admission. They do not depend on
+`explain`. The tool terminals of the following tool round set
+`parent_event_id` to the invocation that requested them.
+
+Usage is recorded in the detail and the attempts only. `agent_events.token_*`
+stays NULL for invocation events; `agent_runs` keeps the only aggregate.
+Reasoning text is never recorded.
+
+`agent_model_call_details`:
+
+| Column | Meaning |
+| --- | --- |
+| `operation_id`, `logical_attempt` | The inference operation and the logical request within the round. |
+| `purpose`, `model`, `provider` | `InferencePurpose` (snake_case) and the admitted model and provider. |
+| `status` | `succeeded`, `failed` or `cancelled`. |
+| `finish_reason` | The provider's raw finish reason; NULL when it sent none. |
+| `effective_finish_reason` | The reason that drove lifecycle decisions, only when it differs from `finish_reason`. |
+| `error_kind`, `error_message` | Typed `ErrorKind` of a failed or cancelled request and its message (at most 500 characters). The message is stored only with bodies enabled. |
+| `usage_status`, `input_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `output_tokens` | Qualified usage summed over the attempts. A lane is NULL, never 0, when any dispatched attempt did not report it, so a retry after an unreported failure leaves the total unknown while the successful attempt keeps its own count. `provider_exact` when every lane is known, `provider_partial` when some are, `unavailable` when none are. |
+| `provider_response_id` | The response id, or the last one an attempt reported. |
+| `ttft_ms`, `duration_ms` | Time to the first stream update and the whole request, across its attempts. |
+| `attempt_count`, `failed_attempt_count` | Physical attempts and those whose terminal was not `succeeded`. |
+| `first_attempt_error_kind`, `last_attempt_error_kind` | Error kind of the first and the last attempt that reported one. |
+| `tool_call_count`, `tool_calls` | Tool calls the model returned, as JSON `[{"provider_tool_call_id","name"}]`; NULL when none. Arguments live in `agent_tool_call_details`. |
+| `output_text`, `output_status`, `output_bytes` | The answer text, with the same statuses and limit as tool bodies. `not_applicable` when the request produced no output. A tool-only answer stores an empty string. |
+| `body_captured_at` | As for tool call details. |
+
+`agent_model_attempts`:
+
+| Column | Meaning |
+| --- | --- |
+| `attempt_index` | 0-based physical attempt within the invocation. |
+| `request_id`, `protocol`, `request_hash`, `wire_bytes` | Identity of the exact serialized provider payload. |
+| `dispatch_started` | Whether transport started; a prepared request that never left has `false`. |
+| `status`, `error_kind`, `error_message` | The attempt terminal; NULL when none was observed. The message follows the body setting. |
+| `usage_status` and the token lanes | Usage the attempt reported, as above. |
+| `provider_response_id`, `started_at`, `ended_at` | Response id and the times the runtime admitted the request and saw its terminal. |
+| `body_captured_at` | Set when an error message was stored. |
+
+`ASTRA_TRACE_BODIES` and `ASTRA_TRACE_BODY_RETENTION_DAYS` govern these bodies
+as well: the sweeper clears `output_text` and the error messages, sets
+`output_status` to `expired`, and keeps every fact and token count. Session
+hard delete and the single-event delete API remove both tables with the event.
+
+A Run's model requests and their retries:
+
+```sql
+SELECT e.event_id, d.logical_attempt, d.status, d.usage_status,
+       d.input_tokens, d.output_tokens, d.attempt_count,
+       a.attempt_index, a.status AS attempt_status, a.error_kind
+FROM agent_events e
+JOIN agent_model_call_details d
+  ON d.user_id = e.user_id AND d.session_id = e.session_id
+ AND d.event_id = e.event_id
+LEFT JOIN agent_model_attempts a
+  ON a.user_id = d.user_id AND a.session_id = d.session_id
+ AND a.invocation_event_id = d.event_id
+WHERE e.user_id = ? AND e.session_id = ? AND e.run_id = ?
+  AND e.event_type = 'model_invocation'
+ORDER BY e.created_at, a.attempt_index;
 ```
 
 ## Model request attribution and usage

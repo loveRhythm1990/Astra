@@ -3093,6 +3093,10 @@ pub struct TurnEventBuffer {
     trace_ingestion: Option<(String, String, u64, crate::event_ingestion::IngestionSender)>,
     /// Trace spans are uploaded only for explain runs; tool terminals always.
     trace_span_ingestion: bool,
+    /// Model invocations recorded before the sink was bound.
+    pending_model_invocations: Vec<crate::event_ingestion::ModelInvocationRecord>,
+    /// The latest `model_invocation` event; the next tool round links to it.
+    last_model_invocation_event_id: Option<String>,
     early_events: Vec<JournalEvent>,
     events: std::collections::VecDeque<JournalEvent>,
     journal_owner: Option<OwnerScope>,
@@ -3148,6 +3152,8 @@ impl TurnEventBuffer {
         Self {
             trace_ingestion: None,
             trace_span_ingestion: false,
+            pending_model_invocations: Vec::new(),
+            last_model_invocation_event_id: None,
             early_events: Vec::new(),
             events: std::collections::VecDeque::new(),
             journal_owner: None,
@@ -3173,6 +3179,8 @@ impl TurnEventBuffer {
         Self {
             trace_ingestion: None,
             trace_span_ingestion: false,
+            pending_model_invocations: Vec::new(),
+            last_model_invocation_event_id: None,
             early_events: Vec::new(),
             events: std::collections::VecDeque::new(),
             journal_owner: None,
@@ -3394,7 +3402,16 @@ impl TurnEventBuffer {
             meta.insert("source".into(), serde_json::json!(source));
         }
         evt.metadata = Some(serde_json::Value::Object(meta));
-        let evt = evt.with_qualified_usage(r.usage);
+        let mut evt = evt.with_qualified_usage(r.usage);
+        if let (Some(invocation), Some(serde_json::Value::Object(meta))) = (
+            self.last_model_invocation_event_id.as_ref(),
+            evt.metadata.as_mut(),
+        ) {
+            meta.insert(
+                crate::event_ingestion::MODEL_INVOCATION_EVENT_ID_META_KEY.into(),
+                serde_json::Value::String(invocation.clone()),
+            );
+        }
         self.enqueue_tool_call_terminals(&evt);
         self.push_event(evt);
         self.round += 1;
@@ -3430,6 +3447,11 @@ impl TurnEventBuffer {
     /// Whether no events have been collected.
     pub fn is_empty(&self) -> bool {
         self.early_events.is_empty() && self.events.is_empty()
+    }
+
+    /// Model invocations wait here until a trace sink is bound.
+    pub fn has_pending_model_invocations(&self) -> bool {
+        !self.pending_model_invocations.is_empty()
     }
 
     /// Flush all collected events to the journal (one IO, with fsync).
@@ -3484,11 +3506,48 @@ impl TurnEventBuffer {
         }
         self.trace_ingestion = Some((user.into(), session.into(), generation, sender));
         self.trace_span_ingestion = trace_spans;
-        // A late binding still owns rounds recorded before it.
+        // A late binding still owns invocations and rounds recorded before it.
+        for record in std::mem::take(&mut self.pending_model_invocations) {
+            self.enqueue_model_invocation(record);
+        }
         for event in self.early_events.iter().chain(self.events.iter()) {
             self.enqueue_tool_call_terminals(event);
         }
         Ok(())
+    }
+
+    /// Record one logical model invocation. The next tool round links its
+    /// terminals to this invocation.
+    pub fn record_model_invocation(
+        &mut self,
+        record: crate::event_ingestion::ModelInvocationRecord,
+    ) {
+        let Some(session) = self.session_id.as_deref() else {
+            return;
+        };
+        self.last_model_invocation_event_id = Some(
+            crate::event_ingestion::IngestionEvent::model_invocation_event_id(&record, session),
+        );
+        if self.trace_ingestion.is_some() {
+            self.enqueue_model_invocation(record);
+        } else {
+            self.pending_model_invocations.push(record);
+        }
+    }
+
+    fn enqueue_model_invocation(&self, record: crate::event_ingestion::ModelInvocationRecord) {
+        let Some((user, session, _, sender)) = &self.trace_ingestion else {
+            return;
+        };
+        if self.scope_rejected {
+            return;
+        }
+        sender.enqueue(crate::event_ingestion::IngestionEvent::model_invocation(
+            record,
+            user,
+            session,
+            sender.trace_bodies(),
+        ));
     }
 
     /// Persist the round's tool terminals as soon as the round is recorded,

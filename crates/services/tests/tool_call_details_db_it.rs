@@ -10,7 +10,7 @@
 
 use astra_services::auth::session::{DatabaseSessionService, SessionService};
 use astra_services::event_ingestion::{
-    EventIngestionWorker, IngestionConfig, TOOL_CALL_DETAIL_BODY_MAX_BYTES,
+    EventIngestionWorker, IngestionConfig, TRACE_BODY_MAX_BYTES,
 };
 use astra_services::session_journal::{
     LlmRoundRecord, ToolCallDisposition, ToolCallRecord, ToolPreDispatchRejection, TurnEventBuffer,
@@ -452,7 +452,7 @@ async fn an_oversized_result_is_truncated_on_a_character_boundary() {
     let pool = shared.get().clone();
     let owner = Owner::create(&pool, "tool-details-truncated").await;
     // One ASCII byte shifts every two-byte character off the even limit.
-    let result = format!("x{}", "é".repeat(TOOL_CALL_DETAIL_BODY_MAX_BYTES / 2));
+    let result = format!("x{}", "é".repeat(TRACE_BODY_MAX_BYTES / 2));
 
     owner
         .ingest_round(
@@ -471,7 +471,7 @@ async fn an_oversized_result_is_truncated_on_a_character_boundary() {
     let stored = rows[0].get::<String, _>("result");
     assert_eq!(rows[0].get::<String, _>("result_status"), "truncated");
     assert_eq!(rows[0].get::<i64, _>("result_bytes"), result.len() as i64);
-    assert_eq!(stored.len(), TOOL_CALL_DETAIL_BODY_MAX_BYTES - 1);
+    assert_eq!(stored.len(), TRACE_BODY_MAX_BYTES - 1);
     assert!(result.starts_with(&stored));
     delete_session(&shared, &owner).await;
 }

@@ -4361,7 +4361,7 @@ fn flush_turn_observability(
     let Some(buf) = state.turn_event_buffer.as_mut() else {
         return;
     };
-    if buf.is_empty() {
+    if buf.is_empty() && !buf.has_pending_model_invocations() {
         return;
     }
     if generation_matches

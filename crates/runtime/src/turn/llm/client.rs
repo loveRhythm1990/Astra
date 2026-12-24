@@ -1627,6 +1627,9 @@ pub(crate) struct ProviderAttemptObservation {
     pub qualified_usage: Option<astra_turn_types::CanonicalTokenUsage>,
     /// Inclusive physical input, independent of disjoint billing qualification.
     pub measured_input_tokens: Option<u64>,
+    /// When the observer first admitted this request and saw its terminal.
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl ProviderAttemptObservation {

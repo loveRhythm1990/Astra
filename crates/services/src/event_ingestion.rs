@@ -344,18 +344,22 @@ pub struct IngestionEvent {
     /// persisted 1:1 in `agent_tool_call_details` with the inserted event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_detail: Option<ToolCallDetail>,
+    /// Facts of one `model_invocation` event, persisted 1:1 in
+    /// `agent_model_call_details` with its attempts in `agent_model_attempts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_call_detail: Option<ModelCallDetail>,
 }
 
 /// Inline limit for each tool body. Two bodies plus metadata must stay below
 /// [`DEFAULT_INGESTION_MAX_EVENT_BYTES`] so a large result does not drop the
 /// whole terminal event at admission.
-pub const TOOL_CALL_DETAIL_BODY_MAX_BYTES: usize = 256 * 1024;
+pub const TRACE_BODY_MAX_BYTES: usize = 256 * 1024;
 
 /// Why a tool body column holds what it holds. `text` is NULL unless the
 /// status is `available` or `truncated`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ToolCallBodyStatus {
+pub enum TraceBodyStatus {
     /// The complete body is stored.
     Available,
     /// A prefix is stored; `bytes` is the original length.
@@ -372,7 +376,7 @@ pub enum ToolCallBodyStatus {
     NotApplicable,
 }
 
-impl ToolCallBodyStatus {
+impl TraceBodyStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Available => "available",
@@ -387,15 +391,15 @@ impl ToolCallBodyStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCallBody {
+pub struct TraceBody {
     pub text: Option<String>,
-    pub status: ToolCallBodyStatus,
+    pub status: TraceBodyStatus,
     /// Original UTF-8 length when known.
     pub bytes: Option<u64>,
 }
 
-impl ToolCallBody {
-    fn of(status: ToolCallBodyStatus, bytes: Option<u64>) -> Self {
+impl TraceBody {
+    fn of(status: TraceBodyStatus, bytes: Option<u64>) -> Self {
         Self {
             text: None,
             status,
@@ -406,22 +410,22 @@ impl ToolCallBody {
     fn captured(text: &str, capture: bool) -> Self {
         let bytes = Some(text.len() as u64);
         if !capture {
-            return Self::of(ToolCallBodyStatus::Disabled, bytes);
+            return Self::of(TraceBodyStatus::Disabled, bytes);
         }
-        if text.len() <= TOOL_CALL_DETAIL_BODY_MAX_BYTES {
+        if text.len() <= TRACE_BODY_MAX_BYTES {
             return Self {
                 text: Some(text.to_owned()),
-                status: ToolCallBodyStatus::Available,
+                status: TraceBodyStatus::Available,
                 bytes,
             };
         }
-        let mut end = TOOL_CALL_DETAIL_BODY_MAX_BYTES;
+        let mut end = TRACE_BODY_MAX_BYTES;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         Self {
             text: Some(text[..end].to_owned()),
-            status: ToolCallBodyStatus::Truncated,
+            status: TraceBodyStatus::Truncated,
             bytes,
         }
     }
@@ -441,8 +445,8 @@ pub struct ToolCallDetail {
     pub failure_stage: Option<ToolCallFailureStage>,
     pub error_kind: Option<String>,
     pub error_message: Option<String>,
-    pub arguments: ToolCallBody,
-    pub result: ToolCallBody,
+    pub arguments: TraceBody,
+    pub result: TraceBody,
     pub batch_id: Option<String>,
     pub dispatched_in_parallel: Option<bool>,
 }
@@ -515,23 +519,23 @@ impl ToolCallDetail {
             },
         };
         let arguments = match record.args_full.as_deref() {
-            Some(args) => ToolCallBody::captured(args, capture_bodies),
-            None => ToolCallBody::of(ToolCallBodyStatus::NotCaptured, None),
+            Some(args) => TraceBody::captured(args, capture_bodies),
+            None => TraceBody::of(TraceBodyStatus::NotCaptured, None),
         };
         let result = match (&record.result_artifact, record.result_full.as_deref()) {
             (Some(artifact), _) => {
-                ToolCallBody::of(ToolCallBodyStatus::Artifact, Some(artifact.byte_len))
+                TraceBody::of(TraceBodyStatus::Artifact, Some(artifact.byte_len))
             }
-            (None, Some(result)) => ToolCallBody::captured(result, capture_bodies),
+            (None, Some(result)) => TraceBody::captured(result, capture_bodies),
             (None, None)
                 if matches!(
                     disposition,
                     ToolCallDisposition::Suppressed | ToolCallDisposition::Deferred
                 ) =>
             {
-                ToolCallBody::of(ToolCallBodyStatus::NotApplicable, None)
+                TraceBody::of(TraceBodyStatus::NotApplicable, None)
             }
-            (None, None) => ToolCallBody::of(ToolCallBodyStatus::NotCaptured, None),
+            (None, None) => TraceBody::of(TraceBodyStatus::NotCaptured, None),
         };
         Self {
             invocation_key: record
@@ -551,6 +555,291 @@ impl ToolCallDetail {
             result,
             batch_id: record.batch_id.clone(),
             dispatched_in_parallel: record.parallel,
+        }
+    }
+}
+
+/// Bound for provider error text kept with a model invocation or attempt.
+const MODEL_ERROR_MESSAGE_MAX_BYTES: usize = 4 * 1024;
+
+fn bounded_error_message(message: &str) -> String {
+    if message.len() <= MODEL_ERROR_MESSAGE_MAX_BYTES {
+        return message.to_owned();
+    }
+    let mut end = MODEL_ERROR_MESSAGE_MAX_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned()
+}
+
+/// Token lanes of one invocation or attempt. `None` is unknown, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+impl ModelUsage {
+    pub fn from_canonical(usage: Option<astra_turn_types::CanonicalTokenUsage>) -> Self {
+        usage.map_or_else(Self::default, |usage| Self {
+            input_tokens: usage.input_tokens(),
+            cache_read_tokens: usage.cached_input_tokens(),
+            cache_creation_tokens: usage.cache_creation_tokens(),
+            output_tokens: usage.output_tokens(),
+        })
+    }
+
+    /// `provider_exact` when every lane is known, `provider_partial` when
+    /// some are, `unavailable` when none is.
+    pub fn status(&self) -> &'static str {
+        let lanes = [
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+            self.output_tokens,
+        ];
+        match lanes.iter().filter(|lane| lane.is_some()).count() {
+            4 => "provider_exact",
+            0 => "unavailable",
+            _ => "provider_partial",
+        }
+    }
+}
+
+/// How one logical model invocation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCallStatus {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl ModelCallStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A tool call the model requested, by the model's own id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelToolCall {
+    pub provider_tool_call_id: Option<String>,
+    pub name: String,
+}
+
+/// One physical provider request of an invocation, as Astra observed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAttemptDetail {
+    pub attempt_index: u32,
+    /// Astra's per-request id; never sent to the provider.
+    pub request_id: String,
+    pub protocol: String,
+    pub request_hash: String,
+    pub wire_bytes: u64,
+    pub dispatch_started: bool,
+    /// `None` when the request has no observed terminal.
+    pub status: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub usage: ModelUsage,
+    pub provider_response_id: Option<String>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Facts of one logical model invocation, persisted 1:1 with its
+/// `model_invocation` event in `agent_model_call_details`, and its physical
+/// attempts in `agent_model_attempts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCallDetail {
+    pub operation_id: String,
+    pub logical_attempt: u32,
+    pub purpose: String,
+    pub model: String,
+    pub provider: String,
+    pub status: ModelCallStatus,
+    /// The provider's raw finish reason; `None` when it sent none.
+    pub finish_reason: Option<String>,
+    /// The reason that drove lifecycle decisions when it differs.
+    pub effective_finish_reason: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub usage: ModelUsage,
+    pub provider_response_id: Option<String>,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub tool_calls: Vec<ModelToolCall>,
+    pub output: TraceBody,
+    pub attempts: Vec<ModelAttemptDetail>,
+}
+
+impl ModelCallDetail {
+    /// Whether this invocation stores any body text that the retention
+    /// window must later clear.
+    pub fn holds_body(&self) -> bool {
+        self.output.text.is_some() || self.error_message.is_some()
+    }
+
+    pub fn failed_attempt_count(&self) -> usize {
+        self.attempts
+            .iter()
+            .filter(|attempt| {
+                attempt
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| status != "succeeded")
+            })
+            .count()
+    }
+
+    fn attempt_error_kinds(&self) -> impl Iterator<Item = &str> {
+        self.attempts
+            .iter()
+            .filter_map(|attempt| attempt.error_kind.as_deref())
+    }
+
+    pub fn first_attempt_error_kind(&self) -> Option<&str> {
+        self.attempt_error_kinds().next()
+    }
+
+    pub fn last_attempt_error_kind(&self) -> Option<&str> {
+        self.attempt_error_kinds().last()
+    }
+}
+
+/// Producer facts of one logical model invocation, before the body policy.
+#[derive(Debug, Clone)]
+pub struct ModelInvocationRecord {
+    pub run_id: Option<String>,
+    pub turn: Option<u32>,
+    pub round: u32,
+    pub operation_id: String,
+    pub logical_attempt: u32,
+    pub purpose: String,
+    pub model: String,
+    pub provider: String,
+    pub status: ModelCallStatus,
+    pub finish_reason: Option<String>,
+    pub effective_finish_reason: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub usage: ModelUsage,
+    pub provider_response_id: Option<String>,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub tool_calls: Vec<ModelToolCall>,
+    /// Visible output text. Reasoning is never recorded.
+    pub output_text: Option<String>,
+    pub attempts: Vec<ModelAttemptDetail>,
+    pub created_at: String,
+}
+
+/// `llm_round` metadata naming the invocation whose response carried the
+/// round's tool calls; the round's tool terminals use it as their parent.
+pub const MODEL_INVOCATION_EVENT_ID_META_KEY: &str = "model_invocation_event_id";
+
+impl IngestionEvent {
+    /// The id is derived from the Run-scoped invocation coordinates, so a
+    /// replay of the same invocation resolves to the same row.
+    pub fn model_invocation_event_id(record: &ModelInvocationRecord, session_id: &str) -> String {
+        let turn = record.turn.map(|turn| turn.to_string()).unwrap_or_default();
+        let round = record.round.to_string();
+        let logical_attempt = record.logical_attempt.to_string();
+        stable_event_id(&[
+            "model_invocation",
+            session_id,
+            record.run_id.as_deref().unwrap_or_default(),
+            &record.operation_id,
+            &turn,
+            &round,
+            &logical_attempt,
+        ])
+    }
+
+    /// The `model_invocation` event of one logical model request.
+    pub fn model_invocation(
+        record: ModelInvocationRecord,
+        user_id: &str,
+        session_id: &str,
+        capture_bodies: bool,
+    ) -> Self {
+        let event_id = Self::model_invocation_event_id(&record, session_id);
+        let content = format!(
+            "{} {} in {}ms",
+            record.model,
+            record.status.as_str(),
+            record.duration_ms
+        );
+        let output = match record.output_text.as_deref() {
+            Some(text) => TraceBody::captured(text, capture_bodies),
+            None => TraceBody::of(TraceBodyStatus::NotApplicable, None),
+        };
+        let attempts = record
+            .attempts
+            .into_iter()
+            .map(|mut attempt| {
+                attempt.error_message = attempt
+                    .error_message
+                    .filter(|_| capture_bodies)
+                    .map(|message| bounded_error_message(&message));
+                attempt
+            })
+            .collect();
+        let detail = ModelCallDetail {
+            operation_id: record.operation_id,
+            logical_attempt: record.logical_attempt,
+            purpose: record.purpose,
+            model: record.model.clone(),
+            provider: record.provider,
+            status: record.status,
+            finish_reason: record.finish_reason,
+            effective_finish_reason: record.effective_finish_reason,
+            error_kind: record.error_kind,
+            error_message: record
+                .error_message
+                .filter(|_| capture_bodies)
+                .map(|message| bounded_error_message(&message)),
+            usage: record.usage,
+            provider_response_id: record.provider_response_id,
+            ttft_ms: record.ttft_ms,
+            duration_ms: record.duration_ms,
+            tool_calls: record.tool_calls,
+            output,
+            attempts,
+        };
+        Self {
+            event_id,
+            session_id: session_id.to_owned(),
+            run_id: record.run_id,
+            parent_run_id: None,
+            turn_seq: record.turn,
+            user_id: user_id.to_owned(),
+            event_type: "model_invocation".into(),
+            content: Some(content),
+            // Usage lives in the detail; agent_runs keeps the only aggregate.
+            token_usage: None,
+            llm_model_used: Some(record.model),
+            skill_name: None,
+            metadata: Some(serde_json::json!({
+                "duration_ms": detail.duration_ms,
+                "round": record.round,
+            })),
+            created_at: record.created_at,
+            parent_event_id: None,
+            parent_event_ids: Vec::new(),
+            causal_chain_id: None,
+            history_work_queue_reservation: None,
+            ingestion_enqueued_at: None,
+            tool_call_detail: None,
+            model_call_detail: Some(detail),
         }
     }
 }
@@ -896,6 +1185,7 @@ impl IngestionEvent {
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
             tool_call_detail: None,
+            model_call_detail: None,
         })
     }
 
@@ -919,7 +1209,21 @@ impl IngestionEvent {
             redact_content,
             capture_tool_bodies,
         )?;
-        Ok(events.split_off(1))
+        let mut terminals = events.split_off(1);
+        // The round row is a local journal fact; the invocation that
+        // requested these calls is the persisted parent.
+        if let Some(invocation) = event
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get(MODEL_INVOCATION_EVENT_ID_META_KEY))
+            .and_then(Value::as_str)
+        {
+            for terminal in &mut terminals {
+                terminal.parent_event_id = Some(invocation.to_owned());
+                terminal.parent_event_ids = vec![invocation.to_owned()];
+            }
+        }
+        Ok(terminals)
     }
 
     /// Expand a JournalEvent into one or more IngestionEvents.
@@ -1101,6 +1405,7 @@ impl IngestionEvent {
                     history_work_queue_reservation: None,
                     ingestion_enqueued_at: None,
                     tool_call_detail: Some(ToolCallDetail::from_record(tc, capture_tool_bodies)),
+                    model_call_detail: None,
                 });
             }
         }
@@ -3245,6 +3550,22 @@ impl EventIngestionWorker {
         crate::storage::insert_agent_tool_call_details_batch(&mut tx, &details)
             .await
             .map_err(|error| format!("ingestion tool call detail insert: {error}"))?;
+        let model_details = inserted_events
+            .iter()
+            .filter_map(|event| {
+                event.model_call_detail.as_ref().map(|detail| {
+                    crate::storage::AgentModelCallDetailInsert {
+                        user_id: &event.user_id,
+                        session_id: &event.session_id,
+                        event_id: &event.event_id,
+                        detail,
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        crate::storage::insert_agent_model_call_details_batch(&mut tx, &model_details)
+            .await
+            .map_err(|error| format!("ingestion model call detail insert: {error}"))?;
         crate::storage::apply_ingestion_session_effects(&mut tx, &deltas)
             .await
             .map_err(|error| format!("ingestion session effects: {error}"))?;
@@ -3323,7 +3644,7 @@ mod tests {
         deferred.disposition = Some(ToolCallDisposition::Deferred);
         let detail = ToolCallDetail::from_record(&deferred, false);
         assert_eq!(detail.failure_stage, None);
-        assert_eq!(detail.result.status, ToolCallBodyStatus::NotApplicable);
+        assert_eq!(detail.result.status, TraceBodyStatus::NotApplicable);
 
         let mut stored = executed(true);
         stored.result_full = Some("see artifact".into());
@@ -3339,9 +3660,9 @@ mod tests {
         assert_eq!(detail.failure_stage, None);
         assert_eq!(
             detail.result,
-            ToolCallBody {
+            TraceBody {
                 text: None,
-                status: ToolCallBodyStatus::Artifact,
+                status: TraceBodyStatus::Artifact,
                 bytes: Some(9_000_000),
             }
         );
@@ -3437,6 +3758,7 @@ mod tests {
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
             tool_call_detail: None,
+            model_call_detail: None,
         }
     }
 

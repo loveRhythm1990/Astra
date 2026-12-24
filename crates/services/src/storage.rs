@@ -111,7 +111,7 @@ const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
 const SCHEMA_RECOVERY_GUIDANCE: &str = "keep the database: inspect its schema and the \
     astra_schema_migrations ledger, then follow \"Upgrade the database in place\" in \
     docs/guides/releasing.md";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-24-v142";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-25-v143";
 
 const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_call_details (
             user_id VARCHAR(128) NOT NULL,
@@ -137,6 +137,72 @@ const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool
             PRIMARY KEY (user_id, event_id),
             INDEX idx_agent_tool_call_details_owner_session (user_id, session_id),
             INDEX idx_agent_tool_call_details_body_retention (body_captured_at)
+        )";
+
+const AGENT_MODEL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_model_call_details (
+            user_id VARCHAR(128) NOT NULL,
+            event_id VARCHAR(128) NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            operation_id VARCHAR(128) NOT NULL,
+            logical_attempt BIGINT NOT NULL,
+            purpose VARCHAR(32) NOT NULL,
+            model VARCHAR(255) NOT NULL,
+            provider VARCHAR(64) NOT NULL,
+            status VARCHAR(16) NOT NULL,
+            finish_reason VARCHAR(64) NULL,
+            effective_finish_reason VARCHAR(64) NULL,
+            error_kind VARCHAR(64) NULL,
+            error_message TEXT NULL,
+            usage_status VARCHAR(16) NOT NULL,
+            input_tokens BIGINT NULL,
+            cache_read_tokens BIGINT NULL,
+            cache_creation_tokens BIGINT NULL,
+            output_tokens BIGINT NULL,
+            provider_response_id VARCHAR(255) NULL,
+            ttft_ms BIGINT NULL,
+            duration_ms BIGINT NOT NULL,
+            attempt_count INT NOT NULL,
+            failed_attempt_count INT NOT NULL,
+            first_attempt_error_kind VARCHAR(64) NULL,
+            last_attempt_error_kind VARCHAR(64) NULL,
+            tool_call_count INT NOT NULL,
+            tool_calls TEXT NULL,
+            output_text LONGTEXT NULL,
+            output_status VARCHAR(16) NOT NULL,
+            output_bytes BIGINT NULL,
+            body_captured_at DATETIME(6) NULL,
+            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (user_id, event_id),
+            INDEX idx_agent_model_call_details_owner_session (user_id, session_id),
+            INDEX idx_agent_model_call_details_body_retention (body_captured_at)
+        )";
+
+const AGENT_MODEL_ATTEMPTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_model_attempts (
+            user_id VARCHAR(128) NOT NULL,
+            invocation_event_id VARCHAR(128) NOT NULL,
+            attempt_index INT NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            request_id VARCHAR(64) NOT NULL,
+            protocol VARCHAR(32) NOT NULL,
+            request_hash VARCHAR(80) NOT NULL,
+            wire_bytes BIGINT NOT NULL,
+            dispatch_started BOOL NOT NULL,
+            status VARCHAR(32) NULL,
+            error_kind VARCHAR(64) NULL,
+            error_message TEXT NULL,
+            usage_status VARCHAR(16) NOT NULL,
+            input_tokens BIGINT NULL,
+            cache_read_tokens BIGINT NULL,
+            cache_creation_tokens BIGINT NULL,
+            output_tokens BIGINT NULL,
+            provider_response_id VARCHAR(255) NULL,
+            started_at DATETIME(6) NULL,
+            ended_at DATETIME(6) NULL,
+            body_captured_at DATETIME(6) NULL,
+            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (user_id, invocation_event_id, attempt_index),
+            INDEX idx_agent_model_attempts_owner_session (user_id, session_id),
+            INDEX idx_agent_model_attempts_body_retention (body_captured_at)
         )";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
@@ -2233,6 +2299,178 @@ pub struct AgentEventEdgeInsert<'a> {
     pub parent_event_ids: &'a [String],
 }
 
+pub struct AgentModelCallDetailInsert<'a> {
+    pub user_id: &'a str,
+    pub session_id: &'a str,
+    pub event_id: &'a str,
+    pub detail: &'a crate::event_ingestion::ModelCallDetail,
+}
+
+fn usage_columns(usage: &crate::event_ingestion::ModelUsage) -> [Option<i64>; 4] {
+    [
+        usage.input_tokens,
+        usage.cache_read_tokens,
+        usage.cache_creation_tokens,
+        usage.output_tokens,
+    ]
+    .map(|lane| lane.map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)))
+}
+
+/// Insert the 1:1 detail rows of newly inserted `model_invocation` events and
+/// the physical attempts of each invocation.
+pub async fn insert_agent_model_call_details_batch<T>(
+    tx: &mut T,
+    rows: &[AgentModelCallDetailInsert<'_>],
+) -> Result<(), sqlx::Error>
+where
+    T: TransactionConnection,
+{
+    const DETAIL_BINDS: usize = 30;
+    for chunk in rows.chunks(65_535 / DETAIL_BINDS) {
+        let mut builder = QueryBuilder::<MySql>::new(
+            "INSERT IGNORE INTO agent_model_call_details \
+             (user_id, event_id, session_id, operation_id, logical_attempt, purpose, model, \
+              provider, status, finish_reason, effective_finish_reason, error_kind, \
+              error_message, usage_status, input_tokens, cache_read_tokens, \
+              cache_creation_tokens, output_tokens, provider_response_id, ttft_ms, \
+              duration_ms, attempt_count, failed_attempt_count, first_attempt_error_kind, \
+              last_attempt_error_kind, tool_call_count, tool_calls, output_text, \
+              output_status, output_bytes, body_captured_at, created_at) ",
+        );
+        let mut nullable = Vec::new();
+        builder.push_values(chunk, |mut row, insert| {
+            let detail = insert.detail;
+            let usage = usage_columns(&detail.usage);
+            let tool_calls = (!detail.tool_calls.is_empty())
+                .then(|| serde_json::to_string(&detail.tool_calls).ok())
+                .flatten();
+            nullable.extend([
+                detail.finish_reason.is_some(),
+                detail.effective_finish_reason.is_some(),
+                detail.error_kind.is_some(),
+                detail.error_message.is_some(),
+            ]);
+            nullable.extend(usage.iter().map(Option::is_some));
+            nullable.extend([
+                detail.provider_response_id.is_some(),
+                detail.ttft_ms.is_some(),
+                detail.first_attempt_error_kind().is_some(),
+                detail.last_attempt_error_kind().is_some(),
+                tool_calls.is_some(),
+                detail.output.text.is_some(),
+                detail.output.bytes.is_some(),
+            ]);
+            row.push_bind(insert.user_id)
+                .push_bind(insert.event_id)
+                .push_bind(insert.session_id)
+                .push_bind(&detail.operation_id)
+                .push_bind(i64::from(detail.logical_attempt))
+                .push_bind(&detail.purpose)
+                .push_bind(&detail.model)
+                .push_bind(&detail.provider)
+                .push_bind(detail.status.as_str())
+                .push_bind(&detail.finish_reason)
+                .push_bind(&detail.effective_finish_reason)
+                .push_bind(&detail.error_kind)
+                .push_bind(&detail.error_message)
+                .push_bind(detail.usage.status());
+            for lane in usage {
+                row.push_bind(lane);
+            }
+            row.push_bind(&detail.provider_response_id)
+                .push_bind(
+                    detail
+                        .ttft_ms
+                        .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+                )
+                .push_bind(i64::try_from(detail.duration_ms).unwrap_or(i64::MAX))
+                .push_bind(i32::try_from(detail.attempts.len()).unwrap_or(i32::MAX))
+                .push_bind(i32::try_from(detail.failed_attempt_count()).unwrap_or(i32::MAX))
+                .push_bind(detail.first_attempt_error_kind().map(str::to_owned))
+                .push_bind(detail.last_attempt_error_kind().map(str::to_owned))
+                .push_bind(i32::try_from(detail.tool_calls.len()).unwrap_or(i32::MAX))
+                .push_bind(tool_calls)
+                .push_bind(&detail.output.text)
+                .push_bind(detail.output.status.as_str())
+                .push_bind(detail.output.bytes.map(|bytes| bytes as i64))
+                // Only rows that hold a body enter the retention window.
+                .push(if detail.holds_body() {
+                    "NOW(6)"
+                } else {
+                    "NULL"
+                })
+                .push("NOW(6)");
+        });
+        builder.push(astra_core::matrixone_null_shape_comment(nullable));
+        builder.build().execute(&mut **tx).await?;
+    }
+
+    let attempts = rows
+        .iter()
+        .flat_map(|insert| {
+            insert
+                .detail
+                .attempts
+                .iter()
+                .map(move |attempt| (insert, attempt))
+        })
+        .collect::<Vec<_>>();
+    const ATTEMPT_BINDS: usize = 20;
+    for chunk in attempts.chunks(65_535 / ATTEMPT_BINDS) {
+        let mut builder = QueryBuilder::<MySql>::new(
+            "INSERT IGNORE INTO agent_model_attempts \
+             (user_id, invocation_event_id, attempt_index, session_id, request_id, protocol, \
+              request_hash, wire_bytes, dispatch_started, status, error_kind, error_message, \
+              usage_status, input_tokens, cache_read_tokens, cache_creation_tokens, \
+              output_tokens, provider_response_id, started_at, ended_at, body_captured_at, \
+              created_at) ",
+        );
+        let mut nullable = Vec::new();
+        builder.push_values(chunk, |mut row, (insert, attempt)| {
+            let usage = usage_columns(&attempt.usage);
+            nullable.extend([
+                attempt.status.is_some(),
+                attempt.error_kind.is_some(),
+                attempt.error_message.is_some(),
+            ]);
+            nullable.extend(usage.iter().map(Option::is_some));
+            nullable.extend([
+                attempt.provider_response_id.is_some(),
+                attempt.started_at.is_some(),
+                attempt.ended_at.is_some(),
+            ]);
+            row.push_bind(insert.user_id)
+                .push_bind(insert.event_id)
+                .push_bind(i32::try_from(attempt.attempt_index).unwrap_or(i32::MAX))
+                .push_bind(insert.session_id)
+                .push_bind(&attempt.request_id)
+                .push_bind(&attempt.protocol)
+                .push_bind(&attempt.request_hash)
+                .push_bind(i64::try_from(attempt.wire_bytes).unwrap_or(i64::MAX))
+                .push_bind(attempt.dispatch_started)
+                .push_bind(&attempt.status)
+                .push_bind(&attempt.error_kind)
+                .push_bind(&attempt.error_message)
+                .push_bind(attempt.usage.status());
+            for lane in usage {
+                row.push_bind(lane);
+            }
+            row.push_bind(&attempt.provider_response_id)
+                .push_bind(attempt.started_at.map(|at| at.naive_utc()))
+                .push_bind(attempt.ended_at.map(|at| at.naive_utc()))
+                .push(if attempt.error_message.is_some() {
+                    "NOW(6)"
+                } else {
+                    "NULL"
+                })
+                .push("NOW(6)");
+        });
+        builder.push(astra_core::matrixone_null_shape_comment(nullable));
+        builder.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
 pub struct AgentToolCallDetailInsert<'a> {
     pub user_id: &'a str,
     pub session_id: &'a str,
@@ -2339,6 +2577,44 @@ pub async fn expire_agent_tool_call_detail_bodies(
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// Clear model invocation output and error text, and attempt error text,
+/// captured more than `retention_days` ago; at most `limit` rows per table,
+/// oldest first. Execution facts and usage stay. Returns rows cleared.
+pub async fn expire_agent_model_call_bodies(
+    pool: &sqlx::Pool<MySql>,
+    retention_days: u32,
+    limit: u32,
+) -> Result<u64, sqlx::Error> {
+    let invocations = query(
+        "UPDATE agent_model_call_details SET \
+             output_text = NULL, \
+             error_message = NULL, \
+             output_status = CASE WHEN output_status IN ('available', 'truncated') \
+                 THEN 'expired' ELSE output_status END, \
+             body_captured_at = NULL \
+         WHERE body_captured_at < DATE_SUB(NOW(6), INTERVAL ? DAY) \
+         ORDER BY body_captured_at \
+         LIMIT ?",
+    )
+    .bind(retention_days)
+    .bind(limit.max(1))
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let attempts = query(
+        "UPDATE agent_model_attempts SET error_message = NULL, body_captured_at = NULL \
+         WHERE body_captured_at < DATE_SUB(NOW(6), INTERVAL ? DAY) \
+         ORDER BY body_captured_at \
+         LIMIT ?",
+    )
+    .bind(retention_days)
+    .bind(limit.max(1))
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(invocations.saturating_add(attempts))
 }
 
 pub async fn insert_agent_event_edges_batch<T>(
@@ -4508,6 +4784,14 @@ fn core_schema_declarations() -> Result<CoreSchemaAuthority, sqlx::Error> {
         "agent_tool_call_details",
         AGENT_TOOL_CALL_DETAILS_DDL,
     )?;
+    // One row per `model_invocation` event, keyed like the tool details,
+    // and one row per physical provider request of that invocation.
+    schema.declare(
+        "storage",
+        "agent_model_call_details",
+        AGENT_MODEL_CALL_DETAILS_DDL,
+    )?;
+    schema.declare("storage", "agent_model_attempts", AGENT_MODEL_ATTEMPTS_DDL)?;
 
     schema.declare(
         "storage",

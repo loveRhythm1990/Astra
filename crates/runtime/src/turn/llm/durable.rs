@@ -3944,6 +3944,8 @@ impl ProviderAttemptState {
                     _ => false,
                 };
                 ProviderAttemptObservation {
+                    started_at: None,
+                    ended_at: None,
                     request: request.clone(),
                     dispatch_started: dispatched_attempts.contains_key(attempt),
                     measured_input_tokens: dispatched_attempts

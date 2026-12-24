@@ -219,6 +219,8 @@ impl ProviderAttemptObserver for RunScopedProviderObserver {
                         terminal: None,
                         qualified_usage: None,
                         measured_input_tokens: None,
+                        started_at: Some(chrono::Utc::now()),
+                        ended_at: None,
                     },
                     TokenUsagePresence::default(),
                     None,
@@ -263,6 +265,9 @@ impl ProviderAttemptObserver for RunScopedProviderObserver {
                 astra_core::ErrorKind::ContractViolation,
                 "model attempt terminal changed after it was observed",
             ));
+        }
+        if fact.terminal.is_none() {
+            fact.ended_at = Some(chrono::Utc::now());
         }
         fact.terminal = Some(terminal.clone());
         Ok(())

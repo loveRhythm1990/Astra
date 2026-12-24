@@ -142,7 +142,7 @@ fn trace_flush_owner_session_scope_replay_and_local_independence() {
 #[test]
 #[serial_test::serial(session_journal_dir)]
 fn non_explain_flush_persists_tool_terminals_but_keeps_spans_local() {
-    use astra_services::event_ingestion::ToolCallBodyStatus;
+    use astra_services::event_ingestion::TraceBodyStatus;
     use astra_services::session_journal::{LlmRoundRecord, ToolCallDisposition, ToolCallRecord};
 
     let dir = tempfile::tempdir().unwrap();
@@ -175,7 +175,7 @@ fn non_explain_flush_persists_tool_terminals_but_keeps_spans_local() {
     assert_eq!(terminal.run_id.as_deref(), Some("run"));
     let detail = terminal.tool_call_detail.unwrap();
     assert_eq!(detail.provider_tool_call_id.as_deref(), Some("call_1"));
-    assert_eq!(detail.result.status, ToolCallBodyStatus::Disabled);
+    assert_eq!(detail.result.status, TraceBodyStatus::Disabled);
     assert!(
         receiver.try_recv().is_err(),
         "trace spans stay local outside explain runs"

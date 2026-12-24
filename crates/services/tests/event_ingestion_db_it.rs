@@ -396,6 +396,7 @@ fn test_event_for_user(
         history_work_queue_reservation: None,
         ingestion_enqueued_at: None,
         tool_call_detail: None,
+        model_call_detail: None,
     }
 }
 

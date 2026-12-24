@@ -64,6 +64,16 @@ const SESSION_DELETE_AGENT_TOOL_CALL_DETAILS_SQL: &str = "DELETE FROM agent_tool
          ORDER BY event_id ASC
          LIMIT ?";
 
+const SESSION_DELETE_AGENT_MODEL_CALL_DETAILS_SQL: &str = "DELETE FROM agent_model_call_details
+         WHERE session_id = ? AND user_id = ?
+         ORDER BY event_id ASC
+         LIMIT ?";
+
+const SESSION_DELETE_AGENT_MODEL_ATTEMPTS_SQL: &str = "DELETE FROM agent_model_attempts
+         WHERE session_id = ? AND user_id = ?
+         ORDER BY invocation_event_id ASC, attempt_index ASC
+         LIMIT ?";
+
 const SESSION_DELETE_INFERENCE_SETTLEMENT_DEBTS_SQL: &str =
     "DELETE FROM inference_invocation_settlement_debts
          WHERE session_id = ? AND user_id = ?
@@ -324,6 +334,8 @@ const SESSION_DELETE_CORE_RESIDUAL_TABLES: &[(&str, &str)] = &[
     ("agent_events", "user_id"),
     ("agent_event_edges", "user_id"),
     ("agent_tool_call_details", "user_id"),
+    ("agent_model_call_details", "user_id"),
+    ("agent_model_attempts", "user_id"),
     ("agent_run_openings", "user_id"),
     ("agent_runs", "user_id"),
     ("inference_invocation_settlement_debts", "user_id"),
@@ -762,6 +774,21 @@ pub(crate) async fn hard_delete_session_rows(
     )
     .await?;
     record_table_delete(&mut outcome, "agent_tool_call_details", rows_deleted)?;
+    for (label, statement) in [
+        (
+            "agent_model_call_details",
+            SESSION_DELETE_AGENT_MODEL_CALL_DETAILS_SQL,
+        ),
+        (
+            "agent_model_attempts",
+            SESSION_DELETE_AGENT_MODEL_ATTEMPTS_SQL,
+        ),
+    ] {
+        let rows_deleted =
+            delete_session_rows_session_user_batched(tx, label, statement, session_id, user_id)
+                .await?;
+        record_table_delete(&mut outcome, label, rows_deleted)?;
+    }
 
     outcome.workspace_cleanup_debts_enqueued =
         enqueue_workspace_cleanup_debts_for_session_delete(tx, session_id, user_id).await?;
@@ -877,6 +904,21 @@ pub(crate) async fn hard_delete_session_rows(
     )
     .await?;
     record_table_delete(&mut outcome, "agent_tool_call_details", rows_deleted)?;
+    for (label, statement) in [
+        (
+            "agent_model_call_details",
+            SESSION_DELETE_AGENT_MODEL_CALL_DETAILS_SQL,
+        ),
+        (
+            "agent_model_attempts",
+            SESSION_DELETE_AGENT_MODEL_ATTEMPTS_SQL,
+        ),
+    ] {
+        let rows_deleted =
+            delete_session_rows_session_user_batched(tx, label, statement, session_id, user_id)
+                .await?;
+        record_table_delete(&mut outcome, label, rows_deleted)?;
+    }
 
     verify_core_session_tables_deleted(tx, session_id, user_id).await?;
 

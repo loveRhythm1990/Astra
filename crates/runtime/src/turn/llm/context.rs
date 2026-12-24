@@ -5395,6 +5395,8 @@ mod context_cache_contract_tests {
                 .expect("prepare provider body once");
             let wire = prepared.identity();
             attempts.push(crate::turn::llm::client::ProviderAttemptObservation {
+                started_at: None,
+                ended_at: None,
                 measured_input_tokens: None,
                 qualified_usage: Some(
                     astra_turn_types::CanonicalTokenUsage::new(None, None, None, None).unwrap(),

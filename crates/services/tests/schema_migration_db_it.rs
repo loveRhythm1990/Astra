@@ -536,12 +536,19 @@ async fn shipped_chain_upgrades_the_baseline_online_and_matches_fresh_schema() {
 
     let fresh = fresh_database("ship_new").await;
     let old = fresh_database("ship_old").await;
-    sqlx::query("DROP TABLE `agent_tool_call_details`")
-        .execute(&old.pool)
-        .await
-        .expect("drop the table the baseline does not have");
+    const INTRODUCED: [&str; 3] = [
+        "agent_tool_call_details",
+        "agent_model_call_details",
+        "agent_model_attempts",
+    ];
+    for table in INTRODUCED {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE `{table}`")))
+            .execute(&old.pool)
+            .await
+            .expect("drop a table the baseline does not have");
+    }
     edit_manifest(&old, |tables| {
-        tables.retain(|table| table.name != "agent_tool_call_details")
+        tables.retain(|table| !INTRODUCED.contains(&table.name.as_str()))
     })
     .await;
     set_contract(&old, CORE_SCHEMA_BASELINE_VERSION).await;
@@ -566,7 +573,9 @@ async fn shipped_chain_upgrades_the_baseline_online_and_matches_fresh_schema() {
             ))
             .collect::<Vec<_>>()
     );
-    assert!(table_present(&old, "agent_tool_call_details").await);
+    for table in INTRODUCED {
+        assert!(table_present(&old, table).await, "{table}");
+    }
     assert_eq!(schema_shape(&old).await, schema_shape(&fresh).await);
     assert_eq!(
         session_events(&old, &session_id).await,
