@@ -345,6 +345,16 @@ TABLE_METADATA: dict[str, TableMetadata] = {
         migration_owner="astra_services::storage",
         product_owner="MOI trace analysis, tool call replay and evaluation",
     ),
+    "agent_tool_model_results": TableMetadata(
+        semantic_owner="astra_services::event_ingestion::ToolCallDetail",
+        state_class="durable model-visible tool result",
+        primary_query="join tool terminal by owner, session and event id to recover the model-visible projection",
+        retention_policy="expire inline text with the trace body window, references use the original result expiry, delete on event or session removal",
+        rebuildability="not rebuildable after the live model projection is discarded",
+        merge_guidance="separate sparse consent-only projection avoids rewriting the published tool detail table and duplicating identical results",
+        migration_owner="astra_services::storage",
+        product_owner="MOI trace analysis and evaluation",
+    ),
     "agent_model_call_details": TableMetadata(
         semantic_owner="astra_services::event_ingestion::ModelCallDetail",
         state_class="durable model invocation terminal fact",

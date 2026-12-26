@@ -346,15 +346,26 @@ Neither adds a row, an edge, a detail or a session event count.
 | `invocation_key` | `ToolInvocationIdentity::storage_key()`, shared with the invocation ledger. NULL when the producer recorded no identity, such as a wire-schema rejection. |
 | `provider_tool_call_id` | The id the model sent. `agent_events.tool_call_id` is the canonical runtime id. NULL when unavailable. |
 | `disposition` | `executed`, `unknown`, `rejected`, `reused`, `suppressed` or `deferred`. |
-| `execution_ok` | Executor outcome for `executed` calls only, otherwise NULL. A delivery failure after a successful execution keeps `true`. |
+| `execution_ok` | Known executor outcome for executed calls. NULL when the call never ran or its outcome remains unknown. A delivery failure after a successful execution keeps `true`. |
 | `failure_stage` | `argument_validation`, `capability_unavailable`, `admission`, `dispatch`, `execution` or `delivery`; NULL when the call did not fail or never needed to run. Derived from typed producer facts only. |
 | `error_kind`, `error_message` | Typed `ErrorKind` (snake_case) and the producer error (at most 500 characters). The message is stored only with bodies enabled and is cleared with them. |
 | `arguments` | Credential-redacted arguments recorded in the journal. |
-| `result` | Governed result delivered to the model, not a raw executor payload. |
+| `result` | Governed result from the tool journal. The model-facing projection can differ. |
 | `*_status` | `available`, `truncated` (prefix of `TRACE_BODY_MAX_BYTES`, 256 KiB), `artifact` (out-of-line result), `redacted` (sensitive content withheld), `disabled` (body capture off), `expired` (cleared by retention), `not_captured` or `not_applicable`. The body is non-NULL only for `available` and `truncated`. |
 | `*_bytes` | Original UTF-8 length when known; NULL when not captured. |
 | `batch_id`, `dispatched_in_parallel` | Scheduler batch facts; NULL when execution did not start. |
 | `body_captured_at` | Database time the bodies were stored; NULL when none were stored or after retention cleared them. |
+
+The online v145 migration adds `agent_tool_model_results` keyed by owner and event.
+With bodies enabled, a final text tool message can have a row in this table.
+Match user, session and event when joining the detail. The model-facing text
+is taken after tool result budgeting, including pre-resolved results. It is
+evidence of the local model context, without proof that a later request was
+sent or that a remote provider consumed it. Non-text or unobserved results
+have no projection. A `same_as_result` row references the original result and
+its current status, including expiry. Distinct text has its own bounded,
+redacted body, byte count and retention timestamp. With capture disabled no
+projection rows are written. Error text is excluded from terminal metadata.
 
 An available body preserves an empty string, `[]` and JSON `null` as
 distinct values. Recognized credentials in a body suppress the body.
@@ -431,7 +442,10 @@ failure or cancellation, and the turn buffer enqueues it at once. The event id
 is derived from the session and those coordinates, so a replay adds no row.
 Invocation events are Critical for ingestion admission. They do not depend on
 `explain`. The tool terminals of the following tool round set
-`parent_event_id` to the invocation that requested them.
+`parent_event_id` only for an original provider id in that invocation's
+request batch and the same Run. Runtime-generated dispatches stay unlinked.
+The invocation timestamp is the provider completion time. Its trace duration
+rounds up to milliseconds so a derived start encloses sub-millisecond attempts.
 
 Usage is recorded in the detail and the attempts only. `agent_events.token_*`
 stays NULL for invocation events; `agent_runs` keeps the only aggregate.
@@ -512,8 +526,11 @@ shortens the batch deadline for pending events. It cannot bypass admission,
 retry backoff or a busy writer. A full hint channel leaves the regular
 scheduler in control. The post-terminal task allows up to three seconds for
 outstanding receipts, then records uncertainty. The `unresolved` count
-includes pending, unobservable and delivery-unknown calls. This wait can
-retain resident capacity and is part of the drain cost. A failed receipt write does not change the Run result.
+includes pending, unobservable and delivery-unknown calls. Both root and
+child Runs persist receipts for the generation that committed the terminal.
+The root task releases its loop state and context guard before waiting. A
+separate three-second deadline covers database checkout, lock, insert and
+commit. Failure leaves coverage unconfirmed and preserves the Run outcome.
 
 | Delivery state | Meaning |
 | --- | --- |

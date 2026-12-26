@@ -1395,6 +1395,7 @@ fn model_invocation_record(
     usage: Option<astra_turn_types::CanonicalTokenUsage>,
     ttft_ms: Option<u64>,
     duration_ms: u64,
+    ended_at: chrono::DateTime<chrono::Utc>,
 ) -> astra_services::event_ingestion::ModelInvocationRecord {
     use astra_services::event_ingestion::{
         ModelAttemptDetail, ModelCallStatus, ModelToolCall, ModelUsage,
@@ -1503,7 +1504,7 @@ fn model_invocation_record(
             astra_services::event_ingestion::TraceBody::captured(&output.full_text, capture_bodies)
         }),
         attempts,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: ended_at.to_rfc3339(),
     }
 }
 
@@ -22381,7 +22382,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 }
                 (provider_result, attempt_text.len() as u64)
             };
-            let llm_round_latency_ms = llm_round_start.elapsed().as_millis() as u64;
+            // Stamp before building projections. Round duration up for the trace
+            // so its reconstructed start encloses every observed attempt.
+            let invocation_end = chrono::Utc::now();
+            let llm_elapsed = llm_round_start.elapsed();
+            let llm_round_latency_ms = llm_elapsed.as_millis() as u64;
             if r.is_ok() || provider_observer.dispatched() {
                 record_provider_timing(
                     &mut provider_elapsed_ms,
@@ -22432,7 +22437,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     &provider_attempts,
                     qualified_invocation_usage,
                     attempt_first_stream_update_ms,
-                    llm_round_latency_ms,
+                    llm_elapsed.as_nanos().div_ceil(1_000_000) as u64,
+                    invocation_end,
                 );
                 if r.is_err() && streamed_output_bytes != 0 {
                     // The stream ended after visible output but never committed an answer.
@@ -58194,6 +58200,33 @@ mod tests {
 
         inference_ledger.assert_quiescent();
         provider.assert_complete();
+    }
+
+    #[test]
+    fn provider_schema_rejection_reaches_trace_as_argument_validation() {
+        use crate::turn::agentic::tool_interception::{
+            admit_tool_calls, record_pre_execution_rejections,
+        };
+        use astra_services::event_ingestion::{ToolCallDetail, ToolCallFailureStage};
+        let calls = vec![
+            json!({"id":"schema-invalid","type":"function","function":{"name":"lookup","arguments":"{}"}}),
+        ];
+        let mut admission = admit_tool_calls(&calls, Some("tool_calls"));
+        let schema = json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}});
+        ServerAgenticLoopHost::reject_calls_outside_wire_schema(&mut admission, &[schema]);
+        let mut state = create_test_state();
+        record_pre_execution_rejections(&mut state, admission.rejected);
+        let record = state
+            .stall
+            .tool_call_records
+            .last()
+            .expect("rejected before dispatch");
+        let detail = ToolCallDetail::from_record(record, false);
+        assert_eq!(
+            detail.failure_stage,
+            Some(ToolCallFailureStage::ArgumentValidation)
+        );
+        assert_eq!(detail.execution_ok, None);
     }
 
     #[tokio::test(flavor = "current_thread")]

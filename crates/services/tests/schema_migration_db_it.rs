@@ -542,7 +542,8 @@ async fn shipped_chain_upgrades_the_baseline_online_and_matches_fresh_schema() {
     let fresh = fresh_database("ship_new").await;
     let old = fresh_database("ship_old").await;
     with_two_dbs(fresh, old, |fresh, old| async move {
-        const INTRODUCED: [&str; 4] = [
+        const INTRODUCED: [&str; 5] = [
+            "agent_tool_model_results",
             "agent_run_trace_coverage",
             "agent_tool_call_details",
             "agent_model_call_details",

@@ -813,12 +813,13 @@ fn char_literal() { let slash = '/'; }
         self.assertIn("runner_model_binding_publications", self.tables)
         for table in (
             "agent_tool_call_details",
+            "agent_tool_model_results",
             "agent_model_call_details",
             "agent_model_attempts",
             "agent_run_trace_coverage",
         ):
             self.assertIn(table, self.tables)
-        self.assertEqual(self.summary["unique_table_count"], 76)
+        self.assertEqual(self.summary["unique_table_count"], 77)
 
     def test_global_inventory_has_no_duplicate_table_names(self) -> None:
         self.assertEqual({}, self.summary["duplicate_table_names"])

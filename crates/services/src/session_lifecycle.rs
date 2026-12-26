@@ -59,6 +59,11 @@ const SESSION_DELETE_AGENT_EVENT_EDGES_SQL: &str = "DELETE FROM agent_event_edge
          ORDER BY child_event_id ASC, parent_event_id ASC, relation_kind ASC
          LIMIT ?";
 
+const SESSION_DELETE_AGENT_TOOL_MODEL_RESULTS_SQL: &str = "DELETE FROM agent_tool_model_results
+         WHERE session_id = ? AND user_id = ?
+         ORDER BY event_id ASC
+         LIMIT ?";
+
 const SESSION_DELETE_AGENT_TOOL_CALL_DETAILS_SQL: &str = "DELETE FROM agent_tool_call_details
          WHERE session_id = ? AND user_id = ?
          ORDER BY event_id ASC
@@ -338,6 +343,7 @@ const SESSION_DELETE_CORE_RESIDUAL_TABLES: &[(&str, &str)] = &[
     ("agent_events", "user_id"),
     ("agent_event_edges", "user_id"),
     ("agent_tool_call_details", "user_id"),
+    ("agent_tool_model_results", "user_id"),
     ("agent_model_call_details", "user_id"),
     ("agent_model_attempts", "user_id"),
     ("agent_run_trace_coverage", "user_id"),
@@ -781,6 +787,10 @@ pub(crate) async fn hard_delete_session_rows(
     record_table_delete(&mut outcome, "agent_tool_call_details", rows_deleted)?;
     for (label, statement) in [
         (
+            "agent_tool_model_results",
+            SESSION_DELETE_AGENT_TOOL_MODEL_RESULTS_SQL,
+        ),
+        (
             "agent_model_call_details",
             SESSION_DELETE_AGENT_MODEL_CALL_DETAILS_SQL,
         ),
@@ -914,6 +924,10 @@ pub(crate) async fn hard_delete_session_rows(
     .await?;
     record_table_delete(&mut outcome, "agent_tool_call_details", rows_deleted)?;
     for (label, statement) in [
+        (
+            "agent_tool_model_results",
+            SESSION_DELETE_AGENT_TOOL_MODEL_RESULTS_SQL,
+        ),
         (
             "agent_model_call_details",
             SESSION_DELETE_AGENT_MODEL_CALL_DETAILS_SQL,

@@ -16082,13 +16082,6 @@ impl AgenticRunLifecycleService {
                         )
                         .await;
                     }
-                    // The terminal and stream are already settled. Capture loss must
-                    // never change the Run outcome or stall the provider hot path.
-                    if let (Some(pool), Some(buffer)) = (persist_ctx.shared_pool.as_ref(), state.turn_event_buffer.as_mut())
-                        && let Err(error) = buffer.persist_trace_coverage(pool.get(), &bg_user_id, &bg_session_id, &bg_run_id, execution_owner_generation).await
-                    {
-                        tracing::warn!(target:"astra_runtime::run_lifecycle",run_id=%bg_run_id,%error,"trace coverage unavailable");
-                    }
                 })
                 .await;
                 if let Some(guard) = bg_root_runtime_context_guard.as_mut() {
@@ -16096,11 +16089,30 @@ impl AgenticRunLifecycleService {
                         .settle(owner_terminal_committed.then_some(persisted_status))
                         .await;
                 }
+                let coverage = if owner_terminal_committed
+                    && let (Some(pool), Some(buffer)) = (
+                        persist_ctx.shared_pool.as_ref(),
+                        state.turn_event_buffer.as_mut(),
+                    ) {
+                    Some(buffer.persist_trace_coverage(
+                        pool.get(),
+                        &bg_user_id,
+                        &bg_session_id,
+                        &bg_run_id,
+                        execution_owner_generation,
+                    ))
+                } else {
+                    None
+                };
                 drop(state);
                 drop(bg_root_runtime_context_guard);
-                // Release resident capacity after dropping the resident
-                // context and its interaction sender clones. This run task
-                // retains cleanup custody without keeping the stream open.
+                // The owned task retains cleanup custody without holding stream
+                // senders or the resident context during the bounded receipt write.
+                if let Some(coverage) = coverage
+                    && let Err(error) = coverage.await
+                {
+                    tracing::warn!(target:"astra_runtime::run_lifecycle",run_id=%bg_run_id,%error,"trace coverage unavailable");
+                }
             }),
             "agentic_loop_owned_execution",
         );
@@ -27401,7 +27413,7 @@ impl ServerSubRunExecutor {
         }
         flush_turn_observability(&mut loop_state, &config.user_id, &config.session_id,
             control_authority == Some(DurableSubrunControlAuthority::Cancelled),
-            None, execution_owner_generation);
+            self.trace_ingestion.as_ref(), execution_owner_generation);
 
         if let Some(pool) = self.shared_pool.as_ref()
             && let Err(error) = materialize_server_run_transcript_evidence(
@@ -27459,6 +27471,16 @@ impl ServerSubRunExecutor {
                 termination,
                 server_subrun_live_reason(&outcome, &loop_state),
             );
+        }
+        if durable_terminal_committed
+            && let (Some(pool), Some(buffer), Some(generation)) = (
+                self.shared_pool.as_ref(), loop_state.turn_event_buffer.as_mut(), execution_owner_generation,
+            )
+            && let Err(error) = buffer.persist_trace_coverage(
+                pool.get(), &config.user_id, &config.session_id, &config.run_id, generation,
+            ).await
+        {
+            tracing::warn!(target:"astra_runtime::run_lifecycle",run_id=%config.run_id,%error,"subrun trace coverage unavailable");
         }
         if let Some(authority) = control_authority {
             return Ok(astra_services::coordination::AgentResult {

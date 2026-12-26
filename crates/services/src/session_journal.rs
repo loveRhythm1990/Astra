@@ -1012,6 +1012,9 @@ pub struct ToolCallRecord {
     /// canonical id. Observation linkage only, never execution identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_tool_call_id: Option<String>,
+    /// Matched against the requesting provider batch before journal admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_invocation_event_id: Option<String>,
     /// Tool name.
     pub name: String,
     /// Whether the observed result was successfully delivered and accepted.
@@ -1082,8 +1085,8 @@ pub struct ToolCallRecord {
     /// boundary. This is separate from `result_full`: the durable field may
     /// be an owner-scoped artifact replacement, which is a storage pointer
     /// rather than observation evidence. The live lane is skipped on
-    /// serialization and is only used while the current runtime evaluates
-    /// feedback.
+    /// serialization. The journal copy can carry the final model-facing text
+    /// for consented tracing without changing runtime feedback.
     #[serde(skip)]
     pub runtime_model_result_full: Option<String>,
     /// Semantic `start_work` outcome captured before artifact presentation.
@@ -3092,6 +3095,12 @@ const TURN_EVENT_EARLY_CAP: usize = TURN_EVENT_BUFFER_CAP / 2;
 const TURN_EVENT_DROPPED_META_KEY: &str = "dropped_events_before";
 const TURN_EVENTS_OMITTED_META_KEY: &str = "turn_events_omitted";
 
+struct RequestedTools {
+    run_id: String,
+    invocation: String,
+    provider_ids: std::collections::HashSet<String>,
+}
+
 pub struct TurnEventBuffer {
     trace_coverage: std::sync::Mutex<trace_coverage::Coverage>,
     input_prefix: trace_input::Prefix,
@@ -3100,8 +3109,8 @@ pub struct TurnEventBuffer {
     trace_span_ingestion: bool,
     /// Model invocations recorded before the sink was bound.
     pending_model_invocations: Vec<crate::event_ingestion::ModelInvocationRecord>,
-    /// The latest `model_invocation` event; the next tool round links to it.
-    last_model_invocation_event_id: Option<String>,
+    /// Only provider-requested calls in the next matching batch have a model parent.
+    requested_tools: Option<RequestedTools>,
     early_events: Vec<JournalEvent>,
     events: std::collections::VecDeque<JournalEvent>,
     journal_owner: Option<OwnerScope>,
@@ -3160,7 +3169,7 @@ impl TurnEventBuffer {
             input_prefix: Default::default(),
             trace_span_ingestion: false,
             pending_model_invocations: Vec::new(),
-            last_model_invocation_event_id: None,
+            requested_tools: None,
             early_events: Vec::new(),
             events: std::collections::VecDeque::new(),
             journal_owner: None,
@@ -3189,7 +3198,7 @@ impl TurnEventBuffer {
             input_prefix: Default::default(),
             trace_span_ingestion: false,
             pending_model_invocations: Vec::new(),
-            last_model_invocation_event_id: None,
+            requested_tools: None,
             early_events: Vec::new(),
             events: std::collections::VecDeque::new(),
             journal_owner: None,
@@ -3364,7 +3373,20 @@ impl TurnEventBuffer {
         evt.ttft_ms = r.ttft_ms;
         evt.duration_ms = r.duration_ms;
         evt.tool_calls_returned = Some(r.tool_calls_returned);
-        if let Some(tool_calls) = r.tool_calls {
+        let mut requested = self
+            .requested_tools
+            .take()
+            .filter(|batch| r.run_id.as_ref() == Some(&batch.run_id));
+        if let Some(mut tool_calls) = r.tool_calls {
+            for tool in &mut tool_calls {
+                tool.model_invocation_event_id = requested.as_mut().and_then(|batch| {
+                    let id = tool.provider_tool_call_id.as_ref()?;
+                    batch
+                        .provider_ids
+                        .remove(id)
+                        .then(|| batch.invocation.clone())
+                });
+            }
             evt = evt.with_tool_calls(tool_calls);
         }
         let mut meta = serde_json::Map::new();
@@ -3411,16 +3433,7 @@ impl TurnEventBuffer {
             meta.insert("source".into(), serde_json::json!(source));
         }
         evt.metadata = Some(serde_json::Value::Object(meta));
-        let mut evt = evt.with_qualified_usage(r.usage);
-        if let (Some(invocation), Some(serde_json::Value::Object(meta))) = (
-            self.last_model_invocation_event_id.as_ref(),
-            evt.metadata.as_mut(),
-        ) {
-            meta.insert(
-                crate::event_ingestion::MODEL_INVOCATION_EVENT_ID_META_KEY.into(),
-                serde_json::Value::String(invocation.clone()),
-            );
-        }
+        let evt = evt.with_qualified_usage(r.usage);
         self.enqueue_tool_call_terminals(&evt);
         self.push_event(evt);
         self.round += 1;
@@ -3525,6 +3538,15 @@ impl TurnEventBuffer {
         Ok(())
     }
 
+    /// Only collect ephemeral model-facing text when the bound sink requests it.
+    pub fn captures_trace_bodies(&self) -> bool {
+        !self.scope_rejected
+            && self
+                .trace_ingestion
+                .as_ref()
+                .is_some_and(|(_, _, _, sender)| sender.trace_bodies())
+    }
+
     /// Record one logical model invocation. The next tool round links its
     /// terminals to this invocation.
     pub fn record_model_invocation(
@@ -3534,9 +3556,21 @@ impl TurnEventBuffer {
         let Some(session) = self.session_id.as_deref() else {
             return;
         };
-        self.last_model_invocation_event_id = Some(
-            crate::event_ingestion::IngestionEvent::model_invocation_event_id(&record, session),
-        );
+        self.requested_tools = record
+            .run_id
+            .as_ref()
+            .filter(|_| !record.tool_calls.is_empty())
+            .map(|run| RequestedTools {
+                run_id: run.clone(),
+                invocation: crate::event_ingestion::IngestionEvent::model_invocation_event_id(
+                    &record, session,
+                ),
+                provider_ids: record
+                    .tool_calls
+                    .iter()
+                    .filter_map(|call| call.provider_tool_call_id.clone())
+                    .collect(),
+            });
         if self.trace_ingestion.is_some() {
             self.enqueue_model_invocation(record);
         } else {

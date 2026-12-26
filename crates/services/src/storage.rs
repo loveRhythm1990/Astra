@@ -111,7 +111,7 @@ const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
 const SCHEMA_RECOVERY_GUIDANCE: &str = "keep the database: inspect its schema and the \
     astra_schema_migrations ledger, then follow \"Upgrade the database in place\" in \
     docs/guides/releasing.md";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-26-v144";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-27-v145";
 
 const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_call_details (
             user_id VARCHAR(128) NOT NULL,
@@ -137,6 +137,19 @@ const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool
             PRIMARY KEY (user_id, event_id),
             INDEX idx_agent_tool_call_details_owner_session (user_id, session_id),
             INDEX idx_agent_tool_call_details_body_retention (body_captured_at)
+        )";
+
+const AGENT_TOOL_MODEL_RESULTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_model_results (
+            user_id VARCHAR(128) NOT NULL,
+            event_id VARCHAR(128) NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            model_result LONGTEXT NULL,
+            model_result_status VARCHAR(16) NOT NULL,
+            model_result_bytes BIGINT NULL,
+            body_captured_at DATETIME(6) NULL,
+            PRIMARY KEY (user_id, event_id),
+            INDEX idx_tool_model_result_session (user_id, session_id),
+            INDEX idx_tool_model_result_retention (body_captured_at)
         )";
 
 const AGENT_MODEL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_model_call_details (
@@ -2573,13 +2586,52 @@ where
         ));
         builder.build().execute(&mut **tx).await?;
     }
+
+    // Sparse, consent-only projections. A reference never gets a second copy
+    // of the bytes or an independent expiry time.
+    use crate::event_ingestion::ModelToolResult;
+    let projections = rows
+        .iter()
+        .filter_map(|insert| {
+            let (text, status, bytes) = match insert.detail.model_result.as_ref()? {
+                ModelToolResult::SameAsResult => {
+                    (None, "same_as_result", insert.detail.result.bytes)
+                }
+                ModelToolResult::Projection(body) => {
+                    (body.text.as_deref(), body.status.as_str(), body.bytes)
+                }
+            };
+            Some((insert, text, status, bytes.map(|b| b as i64)))
+        })
+        .collect::<Vec<_>>();
+    for chunk in projections.chunks(65_535 / 6) {
+        let mut builder = QueryBuilder::<MySql>::new(
+            "INSERT INTO agent_tool_model_results \
+             (user_id,event_id,session_id,model_result,model_result_status,model_result_bytes,body_captured_at) ",
+        );
+        builder.push_values(chunk, |mut row, (insert, text, status, bytes)| {
+            row.push_bind(insert.user_id)
+                .push_bind(insert.event_id)
+                .push_bind(insert.session_id)
+                .push_bind(*text)
+                .push_bind(*status)
+                .push_bind(*bytes)
+                .push(if text.is_some() { "NOW(6)" } else { "NULL" });
+        });
+        builder.push(astra_core::matrixone_null_shape_comment(
+            chunk
+                .iter()
+                .flat_map(|(_, text, _, bytes)| [text.is_some(), bytes.is_some()]),
+        ));
+        builder.build().execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
-/// Clear the bodies of at most `limit` detail rows captured more than
+/// Clear at most `limit` detail rows per table captured more than
 /// `retention_days` ago, oldest first. The cutoff uses the database clock that
 /// stamped `body_captured_at`. Execution facts and the terminal event stay.
-/// Returns the number of rows cleared; a full batch means more may be due.
+/// Returns the sum of rows cleared across both tables.
 pub async fn expire_agent_tool_call_detail_bodies(
     pool: &sqlx::Pool<MySql>,
     retention_days: u32,
@@ -2603,7 +2655,18 @@ pub async fn expire_agent_tool_call_detail_bodies(
     .bind(limit.max(1))
     .execute(pool)
     .await?;
-    Ok(result.rows_affected())
+    let projected = query(
+        "UPDATE agent_tool_model_results SET model_result = NULL, model_result_status = 'expired', \
+         body_captured_at = NULL WHERE body_captured_at < DATE_SUB(NOW(6), INTERVAL ? DAY) \
+         ORDER BY body_captured_at LIMIT ?",
+    )
+    .bind(retention_days)
+    .bind(limit.max(1))
+    .execute(pool)
+    .await?;
+    Ok(result
+        .rows_affected()
+        .saturating_add(projected.rows_affected()))
 }
 
 /// Clear model invocation output and error text, and attempt error text,
@@ -4811,6 +4874,11 @@ fn core_schema_declarations() -> Result<CoreSchemaAuthority, sqlx::Error> {
         "storage",
         "agent_tool_call_details",
         AGENT_TOOL_CALL_DETAILS_DDL,
+    )?;
+    schema.declare(
+        "storage",
+        "agent_tool_model_results",
+        AGENT_TOOL_MODEL_RESULTS_DDL,
     )?;
     // One row per `model_invocation` event, keyed like the tool details,
     // and one row per physical provider request of that invocation.

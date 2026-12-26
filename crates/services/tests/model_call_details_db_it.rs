@@ -810,3 +810,56 @@ async fn run_settlement_flushes_a_sparse_call_before_the_normal_batch_deadline()
     assert_eq!(result, ("complete".into(), 1, 0));
     assert_eq!(model, 1);
 }
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn host_dispatch_is_not_a_tool_requested_by_the_last_model() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "host-dispatch").await;
+    let mut invocation = owner.invocation(0, retried_attempts());
+    invocation.tool_calls.clear();
+    let mut record = tool_call();
+    record.name = "run_next_work_item".into();
+    record.provider_tool_call_id = None;
+    record.tool_call_id = Some("system-work-dispatch-1-0".into());
+    owner
+        .ingest(pool, false, vec![invocation], vec![record])
+        .await;
+    let parent:Option<String>=sqlx::query_scalar("SELECT parent_event_id FROM agent_events WHERE user_id=? AND event_type='tool_call_completed'")
+        .bind(&owner.user_id).fetch_one(pool).await.unwrap();
+    assert_eq!(parent, None);
+    delete_session(&shared, &owner).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn coverage_write_times_out_when_no_connection_can_be_acquired() {
+    let shared = common::setup_pool().await;
+    let owner = Owner::create(shared.get(), "busy-receipt").await;
+    let busy = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(60))
+        .connect_lazy_with((*shared.get().connect_options()).clone());
+    let held = busy.acquire().await.unwrap();
+    let (sender, rx) = astra_services::event_ingestion::IngestionSender::for_tests(1);
+    drop(rx);
+    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+    buffer
+        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender, false)
+        .unwrap();
+    buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
+    tokio::time::pause();
+    let write =
+        buffer.persist_trace_coverage(&busy, &owner.user_id, &owner.session_id, &owner.run_id, 1);
+    tokio::pin!(write);
+    assert!(futures_util::poll!(write.as_mut()).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(4)).await;
+    let outcome = futures_util::poll!(write.as_mut());
+    tokio::time::resume();
+    drop(held);
+    assert!(
+        matches!(outcome,std::task::Poll::Ready(Err(sqlx::Error::Io(e))) if e.kind()==std::io::ErrorKind::TimedOut)
+    );
+    delete_session(&shared, &owner).await;
+}

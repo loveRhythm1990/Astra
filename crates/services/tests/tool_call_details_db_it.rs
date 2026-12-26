@@ -299,13 +299,11 @@ async fn bodies_are_disabled_by_default_but_execution_facts_are_kept() {
     let shared = common::setup_pool().await;
     let pool = shared.get().clone();
     let owner = Owner::create(&pool, "tool-details-disabled").await;
+    let mut batch = mixed_round();
+    batch[0].runtime_model_result_full = Some("private projection".into());
 
     owner
-        .ingest_round(
-            &pool,
-            IngestionConfig::default().trace_bodies,
-            mixed_round(),
-        )
+        .ingest_round(&pool, IngestionConfig::default().trace_bodies, batch)
         .await;
 
     let rows = owner.details(&pool).await;
@@ -316,6 +314,7 @@ async fn bodies_are_disabled_by_default_but_execution_facts_are_kept() {
     assert_eq!(beta.get::<i64, _>("arguments_bytes"), 12);
     assert_eq!(beta.get::<Option<String>, _>("result"), None);
     assert_eq!(beta.get::<String, _>("result_status"), "disabled");
+    assert_eq!(owner.count(&pool, "agent_tool_model_results").await, 0);
     assert_eq!(
         beta.get::<String, _>("provider_tool_call_id"),
         "call_search_2"
@@ -416,7 +415,13 @@ async fn deleting_one_tool_terminal_event_removes_its_detail() {
     let shared = common::setup_pool().await;
     let pool = shared.get().clone();
     let owner = Owner::create(&pool, "tool-details-event-delete").await;
-    owner.ingest_round(&pool, true, mixed_round()).await;
+    let mut batch = mixed_round();
+    let alpha = batch
+        .iter_mut()
+        .find(|r| r.tool_call_id.as_deref() == Some("canon-a"))
+        .unwrap();
+    alpha.runtime_model_result_full = Some("no matches".into());
+    owner.ingest_round(&pool, true, batch).await;
     let event_id: String = sqlx::query_scalar(
         "SELECT event_id FROM agent_events WHERE user_id = ? AND session_id = ? AND tool_call_id = 'canon-a'",
     )
@@ -426,6 +431,7 @@ async fn deleting_one_tool_terminal_event_removes_its_detail() {
     .await
     .expect("load terminal event id");
 
+    assert_eq!(owner.count(&pool, "agent_tool_model_results").await, 1);
     DatabaseEventService::new(astra_core::MatrixOneSettings::from_env())
         .with_pool(shared.clone())
         .delete_event(event_id.clone(), owner.user_id.clone())
@@ -441,6 +447,7 @@ async fn deleting_one_tool_terminal_event_removes_its_detail() {
     .await
     .expect("count deleted detail");
     assert_eq!(details, 0);
+    assert_eq!(owner.count(&pool, "agent_tool_model_results").await, 0);
     assert_eq!(owner.count(&pool, "agent_tool_call_details").await, 4);
     delete_session(&shared, &owner).await;
 }
@@ -500,4 +507,111 @@ async fn delete_session(shared: &astra_core::SharedPool, owner: &Owner) {
         .delete_session(owner.session_id.clone(), owner.user_id.clone())
         .await
         .expect("hard delete session");
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn disabled_capture_never_persists_the_error_preview_in_event_metadata() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "facts-error").await;
+    let mut failed = call("canonical-error", "request-error", "fetch", None);
+    failed.error = Some("synthetic error preview".into());
+    failed.error_kind = Some(astra_core::ErrorKind::ToolTimeout);
+    owner.ingest_round(pool, false, vec![failed]).await;
+    let value: String = sqlx::query_scalar("SELECT CAST(metadata AS CHAR) FROM agent_events WHERE user_id=? AND session_id=? AND tool_call_id='canonical-error'")
+        .bind(&owner.user_id).bind(&owner.session_id).fetch_one(pool).await.unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&value).unwrap();
+    assert_eq!(meta["error_kind"], "tool_timeout");
+    assert!(
+        meta["error"].is_null(),
+        "error text persisted outside the governed body"
+    );
+    delete_session(&shared, &owner).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn executed_with_unknown_outcome_is_not_a_confirmed_failure() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "started-unknown").await;
+    let mut record = call("canonical-unknown", "request-unknown", "write", None);
+    record.disposition = Some(ToolCallDisposition::Executed);
+    record.error_kind = Some(astra_core::ErrorKind::ToolOutcomeUnknown);
+    owner.ingest_round(pool, false, vec![record]).await;
+    let rows = owner.details(pool).await;
+    let row = &rows[0];
+    assert_eq!(row.get::<String, _>("disposition"), "executed");
+    assert_eq!(row.get::<Option<bool>, _>("execution_ok"), None);
+    assert_eq!(row.get::<String, _>("failure_stage"), "execution");
+    assert_eq!(row.get::<String, _>("error_kind"), "tool_outcome_unknown");
+    delete_session(&shared, &owner).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn model_visible_result_shares_identical_bytes_and_expires_independent_projections() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "model-results").await;
+    let mut original = executed(
+        call("a", "p1", "run_next_work_item", None),
+        true,
+        1,
+        "complete board",
+    );
+    original.runtime_model_result_full = Some("summary".into());
+    let mut identical = executed(call("b", "p2", "lookup", None), true, 1, "");
+    identical.runtime_model_result_full = Some(String::new());
+    owner
+        .ingest_round(pool, true, vec![original, identical])
+        .await;
+    let load = || {
+        sqlx::query_as::<_,(String,String,Option<String>,String,i64)>(
+        "SELECT e.tool_call_id,t.result,v.model_result,v.model_result_status,v.model_result_bytes
+         FROM agent_tool_model_results v JOIN agent_tool_call_details t ON t.user_id=v.user_id AND t.event_id=v.event_id
+         JOIN agent_events e ON e.user_id=v.user_id AND e.event_id=v.event_id
+         WHERE v.user_id=? AND v.session_id=? ORDER BY e.tool_call_id")
+        .bind(&owner.user_id).bind(&owner.session_id).fetch_all(pool)
+    };
+    let rows = load().await.unwrap();
+    assert_eq!(
+        rows[0],
+        (
+            "a".into(),
+            "complete board".into(),
+            Some("summary".into()),
+            "available".into(),
+            7
+        )
+    );
+    assert_eq!(
+        rows[1],
+        ("b".into(), "".into(), None, "same_as_result".into(), 0)
+    );
+    sqlx::query(
+        "UPDATE agent_tool_model_results SET body_captured_at=DATE_SUB(NOW(6),INTERVAL 16 DAY)
+        WHERE user_id=? AND body_captured_at IS NOT NULL",
+    )
+    .bind(&owner.user_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    astra_services::storage::expire_agent_tool_call_detail_bodies(pool, 15, 1000)
+        .await
+        .unwrap();
+    let expired = load().await.unwrap();
+    assert_eq!(
+        expired[0],
+        (
+            "a".into(),
+            "complete board".into(),
+            None,
+            "expired".into(),
+            7
+        )
+    );
+    delete_session(&shared, &owner).await;
+    assert_eq!(owner.count(pool, "agent_tool_model_results").await, 0);
 }

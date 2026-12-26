@@ -466,8 +466,8 @@ impl TraceBody {
 }
 
 /// Publishable facts of one tool call terminal. Arguments are the
-/// credential-redacted journal projection and the result is the governed
-/// result delivered to the model, so neither is a raw executor payload.
+/// credential-redacted journal projection. Keep the journal result separate
+/// from the projection actually delivered to the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallDetail {
     /// `ToolInvocationIdentity::storage_key`, shared with the invocation ledger.
@@ -481,8 +481,18 @@ pub struct ToolCallDetail {
     pub error_message: Option<String>,
     pub arguments: TraceBody,
     pub result: TraceBody,
+    /// A model-visible result is present only with body consent and delivery evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_result: Option<ModelToolResult>,
     pub batch_id: Option<String>,
     pub dispatched_in_parallel: Option<bool>,
+}
+
+/// Equal projections share the governed journal bytes and their expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelToolResult {
+    SameAsResult,
+    Projection(TraceBody),
 }
 
 /// Where an unsuccessful call stopped. Derived only from typed producer facts.
@@ -497,7 +507,7 @@ pub enum ToolCallFailureStage {
     Admission,
     /// Delivery was attempted but whether execution started is unknown.
     Dispatch,
-    /// The executor ran and failed.
+    /// The executor started, then failed or lost the outcome.
     Execution,
     /// The executor succeeded but its result was not delivered.
     Delivery,
@@ -530,7 +540,8 @@ impl ToolCallDetail {
         use crate::session_journal::{ToolCallDisposition, ToolPreDispatchRejection};
         let disposition = record.effective_disposition();
         let executed = disposition == ToolCallDisposition::Executed;
-        let execution_ok = executed.then(|| record.execution_ok.unwrap_or(record.ok));
+        let execution_ok = (executed && !record.outcome_is_unknown())
+            .then(|| record.execution_ok.unwrap_or(record.ok));
         let failure_stage = match (record.pre_dispatch_rejection, disposition) {
             (_, ToolCallDisposition::Reused)
             | (_, ToolCallDisposition::Suppressed)
@@ -544,7 +555,7 @@ impl ToolCallDetail {
             (None, ToolCallDisposition::Rejected) => Some(ToolCallFailureStage::Admission),
             (None, ToolCallDisposition::Unknown) => Some(ToolCallFailureStage::Dispatch),
             (None, ToolCallDisposition::Executed) if record.outcome_is_unknown() => {
-                Some(ToolCallFailureStage::Dispatch)
+                Some(ToolCallFailureStage::Execution)
             }
             (None, ToolCallDisposition::Executed) => match (execution_ok, record.ok) {
                 (Some(false), _) => Some(ToolCallFailureStage::Execution),
@@ -561,6 +572,12 @@ impl ToolCallDetail {
                 TraceBody::of(TraceBodyStatus::Artifact, Some(artifact.byte_len))
             }
             (None, Some(result)) => TraceBody::captured(result, capture_bodies),
+            // The journal omits an empty result but retains its measured length.
+            (None, None)
+                if executed && record.output_bytes == Some(0) && !record.outcome_is_unknown() =>
+            {
+                TraceBody::captured("", capture_bodies)
+            }
             (None, None)
                 if matches!(
                     disposition,
@@ -570,6 +587,22 @@ impl ToolCallDetail {
                 TraceBody::of(TraceBodyStatus::NotApplicable, None)
             }
             (None, None) => TraceBody::of(TraceBodyStatus::NotCaptured, None),
+        };
+        let model_result = if capture_bodies {
+            record.runtime_model_result_full.as_deref().map(|text| {
+                // Compare original bytes, including the suffix beyond the cap.
+                // Equal truncated or redacted projections reuse the first scan.
+                if record.result_artifact.is_none()
+                    && (record.result_full.as_deref() == Some(text)
+                        || (text.is_empty() && result.bytes == Some(0)))
+                {
+                    ModelToolResult::SameAsResult
+                } else {
+                    ModelToolResult::Projection(TraceBody::captured(text, true))
+                }
+            })
+        } else {
+            None
         };
         Self {
             invocation_key: record
@@ -591,6 +624,7 @@ impl ToolCallDetail {
                 .map(bounded_error_message),
             arguments,
             result,
+            model_result,
             batch_id: record.batch_id.clone(),
             dispatched_in_parallel: record.parallel,
         }
@@ -794,10 +828,6 @@ pub struct ModelInvocationRecord {
     pub attempts: Vec<ModelAttemptDetail>,
     pub created_at: String,
 }
-
-/// `llm_round` metadata naming the invocation whose response carried the
-/// round's tool calls; the round's tool terminals use it as their parent.
-pub const MODEL_INVOCATION_EVENT_ID_META_KEY: &str = "model_invocation_event_id";
 
 impl IngestionEvent {
     /// The id is derived from the Run-scoped invocation coordinates, so a
@@ -1265,70 +1295,36 @@ impl IngestionEvent {
         {
             return Ok(Vec::new());
         }
-        let mut events = Self::expand_journal_event_with_policy(
+        let session = event
+            .session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("missing session_id for tool terminals")?;
+        let mut terminals = Vec::with_capacity(event.tool_calls.as_ref().map_or(0, Vec::len));
+        Self::append_tool_terminals(
             event,
             user_id,
+            session,
+            None,
             redact_content,
             capture_tool_bodies,
+            &mut terminals,
         )?;
-        let mut terminals = events.split_off(1);
-        // The round row is a local journal fact; the invocation that
-        // requested these calls is the persisted parent.
-        if let Some(invocation) = event
-            .metadata
-            .as_ref()
-            .and_then(|meta| meta.get(MODEL_INVOCATION_EVENT_ID_META_KEY))
-            .and_then(Value::as_str)
-        {
-            for terminal in &mut terminals {
-                terminal.parent_event_id = Some(invocation.to_owned());
-                terminal.parent_event_ids = vec![invocation.to_owned()];
-            }
-        }
         Ok(terminals)
     }
 
-    /// Expand a JournalEvent into one or more IngestionEvents.
-    ///
-    /// For Turn events that contain tool_call_records, this produces:
-    /// 1. The main turn event (same as `from_journal_event`)
-    /// 2. One canonical terminal/disposition event per tool record
-    ///
-    /// This ensures tool-level granularity reaches the DB regardless of
-    /// whether the request came through the HTTP bridge or CLI path.
-    pub fn expand_journal_event(
+    fn append_tool_terminals(
         event: &crate::session_journal::JournalEvent,
         user_id: &str,
-    ) -> Result<Vec<Self>, String> {
-        Self::expand_journal_event_with_redact(event, user_id, false)
-    }
-
-    /// Like [`expand_journal_event`] but applies privacy redaction to both the
-    /// main event and any tool_call expansion content when enabled.
-    pub fn expand_journal_event_with_redact(
-        event: &crate::session_journal::JournalEvent,
-        user_id: &str,
-        redact_content: bool,
-    ) -> Result<Vec<Self>, String> {
-        Self::expand_journal_event_with_policy(event, user_id, redact_content, !redact_content)
-    }
-
-    fn expand_journal_event_with_policy(
-        event: &crate::session_journal::JournalEvent,
-        user_id: &str,
+        session_id: &str,
+        journal_id: Option<&str>,
         redact_content: bool,
         capture_tool_bodies: bool,
-    ) -> Result<Vec<Self>, String> {
-        let main_event = Self::from_journal_event_raw_with_redact(event, user_id, redact_content)?;
-        let session_id = main_event.session_id.clone();
-        let uid = main_event.user_id.clone();
-        let main_event_id = main_event.event_id.clone();
+        events: &mut Vec<Self>,
+    ) -> Result<(), String> {
         let (run_id, parent_run_id, turn_seq) = journal_observation_scope(event);
-        let main_parent_event_id = main_event.parent_event_id.clone();
-        let main_parent_event_ids = main_event.parent_event_ids.clone();
-
-        let mut events = vec![main_event];
-
+        // Only legacy records lacking a producer identity need a journal digest.
+        let mut synthetic_scope = None;
         // Expand embedded records into the same canonical lifecycle dialect
         // emitted by the live runtime. A journal record is already terminal,
         // so synthesizing a second `started` event would be inaccurate.
@@ -1339,23 +1335,32 @@ impl IngestionEvent {
                 };
                 let disposition = tc.effective_disposition();
                 let event_type = tc.canonical_terminal_event_type();
-                let index = i.to_string();
                 let producer_tool_call_id = tc
                     .tool_call_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|value| !value.is_empty());
                 let synthetic_tool_call_id = producer_tool_call_id.is_none();
-                let tool_call_id = producer_tool_call_id.map(str::to_owned).unwrap_or_else(|| {
-                    stable_event_id(&["tool_call", &main_event_id, &index, &tool_name])
-                });
-                // A producer id is already scoped to its run and round, so one
-                // call has one terminal row however often its journal event is
-                // replayed. Only synthetic ids depend on the journal digest.
-                let tc_event_id = match producer_tool_call_id {
-                    Some(id) => stable_event_id(&["tool_call_terminal", &session_id, id]),
-                    None => stable_event_id(&[event_type, &main_event_id, &index, &tool_name]),
+                let (tool_call_id, tc_event_id) = if let Some(id) = producer_tool_call_id {
+                    (
+                        id.to_owned(),
+                        stable_event_id(&["tool_call_terminal", session_id, id]),
+                    )
+                } else {
+                    let index = i.to_string();
+                    if journal_id.is_none() && synthetic_scope.is_none() {
+                        let digest = stable_json_digest(event)?;
+                        synthetic_scope = Some(stable_event_id(&["journal", session_id, &digest]));
+                    }
+                    let scope = journal_id
+                        .or(synthetic_scope.as_deref())
+                        .expect("journal identity");
+                    (
+                        stable_event_id(&["tool_call", scope, &index, &tool_name]),
+                        stable_event_id(&[event_type, scope, &index, &tool_name]),
+                    )
                 };
+                let parent = tc.model_invocation_event_id.as_deref().or(journal_id);
                 let raw_content = match disposition {
                     crate::session_journal::ToolCallDisposition::Executed
                         if tc.outcome_is_unknown() =>
@@ -1364,6 +1369,11 @@ impl IngestionEvent {
                     }
                     crate::session_journal::ToolCallDisposition::Executed if tc.ok => {
                         format!("{} completed in {}ms", tool_name, tc.ms)
+                    }
+                    crate::session_journal::ToolCallDisposition::Executed
+                        if journal_id.is_none() =>
+                    {
+                        format!("{} failed in {}ms", tool_name, tc.ms)
                     }
                     crate::session_journal::ToolCallDisposition::Executed => format!(
                         "{} failed in {}ms: {}",
@@ -1435,18 +1445,15 @@ impl IngestionEvent {
                         Value::String(exit_semantics.clone()),
                     );
                 }
-                metadata.insert(
-                    "error".into(),
-                    tc.error
-                        .as_ref()
-                        .map(|error| Value::String(error.clone()))
-                        .unwrap_or(Value::Null),
-                );
+                // Free-form failures are governed by body consent and expiry in
+                // the detail table. Event metadata must not retain a second copy.
                 metadata.insert(
                     "turn".into(),
                     event.turn.map(Value::from).unwrap_or(Value::Null),
                 );
-                if let Some(ask_user) = tc.ask_user.clone() {
+                if journal_id.is_some()
+                    && let Some(ask_user) = tc.ask_user.clone()
+                {
                     metadata.insert("ask_user".into(), ask_user);
                 }
 
@@ -1455,8 +1462,8 @@ impl IngestionEvent {
                     parent_run_id: parent_run_id.map(ToOwned::to_owned),
                     turn_seq,
                     event_id: tc_event_id,
-                    session_id: session_id.clone(),
-                    user_id: uid.clone(),
+                    session_id: session_id.to_owned(),
+                    user_id: user_id.to_owned(),
                     event_type: event_type.to_string(),
                     content: Some(content),
                     token_usage: None,
@@ -1464,9 +1471,9 @@ impl IngestionEvent {
                     skill_name: Some(tool_name),
                     metadata: Some(Value::Object(metadata)),
                     created_at: event.ts.clone(),
-                    parent_event_id: Some(main_event_id.clone()),
-                    parent_event_ids: vec![main_event_id.clone()],
-                    causal_chain_id: Some(main_event_id.clone()),
+                    parent_event_id: parent.map(str::to_owned),
+                    parent_event_ids: parent.into_iter().map(str::to_owned).collect(),
+                    causal_chain_id: parent.map(str::to_owned),
                     history_work_queue_reservation: None,
                     ingestion_enqueued_at: None,
                     tool_call_detail: Some(ToolCallDetail::from_record(tc, capture_tool_bodies)),
@@ -1474,6 +1481,50 @@ impl IngestionEvent {
                 });
             }
         }
+
+        Ok(())
+    }
+
+    /// Expand a JournalEvent into one or more IngestionEvents.
+    ///
+    /// For Turn events that contain tool_call_records, this produces:
+    /// 1. The main turn event (same as `from_journal_event`)
+    /// 2. One canonical terminal/disposition event per tool record
+    ///
+    /// This ensures tool-level granularity reaches the DB regardless of
+    /// whether the request came through the HTTP bridge or CLI path.
+    pub fn expand_journal_event(
+        event: &crate::session_journal::JournalEvent,
+        user_id: &str,
+    ) -> Result<Vec<Self>, String> {
+        Self::expand_journal_event_with_redact(event, user_id, false)
+    }
+
+    /// Like [`expand_journal_event`] but applies privacy redaction to both the
+    /// main event and any tool_call expansion content when enabled.
+    pub fn expand_journal_event_with_redact(
+        event: &crate::session_journal::JournalEvent,
+        user_id: &str,
+        redact_content: bool,
+    ) -> Result<Vec<Self>, String> {
+        // A journal upload has no live trace body consent.
+        let main_event = Self::from_journal_event_raw_with_redact(event, user_id, redact_content)?;
+        let session_id = main_event.session_id.clone();
+        let main_event_id = main_event.event_id.clone();
+        let main_parent_event_id = main_event.parent_event_id.clone();
+        let main_parent_event_ids = main_event.parent_event_ids.clone();
+
+        let mut events = vec![main_event];
+
+        Self::append_tool_terminals(
+            event,
+            user_id,
+            &session_id,
+            Some(&main_event_id),
+            redact_content,
+            false,
+            &mut events,
+        )?;
 
         // `ToolCallError` is a journal envelope around exactly the same
         // failed call represented by its embedded record. Persist only the
@@ -3772,6 +3823,10 @@ mod tests {
 
         let mut unknown = executed(false);
         unknown.error_kind = Some(astra_core::ErrorKind::ToolOutcomeUnknown);
+        let started = ToolCallDetail::from_record(&unknown, false);
+        assert_eq!(started.execution_ok, None);
+        assert_eq!(started.failure_stage, Some(ToolCallFailureStage::Execution));
+        unknown.disposition = Some(ToolCallDisposition::Unknown);
         let detail = ToolCallDetail::from_record(&unknown, false);
         assert_eq!(detail.failure_stage, Some(ToolCallFailureStage::Dispatch));
         assert_eq!(detail.error_kind.as_deref(), Some("tool_outcome_unknown"));

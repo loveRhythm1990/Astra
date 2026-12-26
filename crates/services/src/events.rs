@@ -1686,6 +1686,7 @@ impl EventService for DatabaseEventService {
         .await
         .map_err(internal_error)?;
         for statement in [
+            "DELETE FROM agent_tool_model_results WHERE user_id = ? AND event_id = ?",
             "DELETE FROM agent_tool_call_details WHERE user_id = ? AND event_id = ?",
             "DELETE FROM agent_model_call_details WHERE user_id = ? AND event_id = ?",
             "DELETE FROM agent_model_attempts WHERE user_id = ? AND invocation_event_id = ?",

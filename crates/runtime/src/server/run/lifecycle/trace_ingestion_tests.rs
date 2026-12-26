@@ -638,9 +638,21 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
             axum::serve(listener, router).await.unwrap();
         }),
     };
-    let owner = uuid::Uuid::new_v4().to_string();
-    let session = uuid::Uuid::new_v4().to_string();
-    crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
+    let owner = format!("provider_authorized:moi:{}", Uuid::new_v4());
+    let session = Uuid::new_v4().to_string();
+    let tenant = Uuid::new_v4().to_string();
+    let key = test_encryptor();
+    let proof = key.sign_provider_session_scope(&owner, &session, "moi", &tenant);
+    sqlx::query(
+        "INSERT INTO agent_sessions (user_id,session_id,tenant_id,metadata) VALUES (?,?,?,?)",
+    )
+    .bind(&owner)
+    .bind(&session)
+    .bind(&tenant)
+    .bind(json!({(astra_services::auth::session::PROVIDER_SCOPE_PROOF_KEY):proof}).to_string())
+    .execute(pool.get())
+    .await
+    .unwrap();
     let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
         pool.get().clone(),
         IngestionConfig {
@@ -648,17 +660,44 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
             ..Default::default()
         },
     );
-    let service = db_backed_test_service(&pool, "trace-journey")
-        .with_model_service(Arc::new(ActiveTestModelService::new(base_url)))
-        .with_trace_ingestion(Some(sender.clone()));
+    let store = DatabaseRunStateStore::new(pool.clone())
+        .with_owner_pod_id("trace-journey")
+        .with_scope_encryptor(key.clone());
+    let service = AgenticRunLifecycleService::new(
+        pool.settings().clone(),
+        key,
+        Arc::new(TokioMutex::new(HashMap::new())),
+        RunEngine::new(Arc::new(store)),
+    )
+    .with_pool(pool.clone())
+    .with_model_service(Arc::new(ActiveTestModelService::new(base_url)))
+    .with_trace_ingestion(Some(sender.clone()));
     let mut runs = Vec::new();
     let mut kinds = std::collections::BTreeSet::new();
     for prompt in [
         "Look up introspect and reflect.",
         "Confirm the preceding results.",
     ] {
-        let mut request = test_request(prompt);
+        let mut request = prepared_test_request(prompt);
         request.session_id = Some(session.clone());
+        request.provider_runtime_authorized = true;
+        request.admitted_model_execution = None;
+        request.runtime_auth = Some(RuntimeAuthRequest {
+            authorization: format!("Bearer {}", Uuid::new_v4()),
+        });
+        request.capability_descriptors =
+            Some(astra_services::runs::RuntimeCapabilityDescriptorsRequest {
+                model_gateway: Some(test_runtime_descriptor(
+                    "trace-test-gateway",
+                    "model_gateway",
+                    &format!("{}/chat/completions", _provider.base_url),
+                )),
+                ..Default::default()
+            });
+        request.provider_run_owner = Some(astra_services::runs::ProviderRunOwner {
+            provider_id: "moi".into(),
+            provider_scope_id: tenant.clone(),
+        });
         let mut stream = ok(service.stream_chat(owner.clone(), request).await);
         let mut events = stream.event_rx.take().unwrap();
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -683,6 +722,12 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
     assert!(
         kinds.contains("turn_complete"),
         "stream event types: {kinds:?}"
+    );
+    let scoped:Vec<String>=sqlx::query_scalar("SELECT DISTINCT e.run_id FROM agent_events e JOIN agent_runs r ON r.user_id=e.user_id AND r.session_id=e.session_id AND r.run_id=e.run_id AND r.tenant_id=e.tenant_id WHERE e.user_id=? AND e.session_id=? AND e.tenant_id=? AND e.event_type='model_invocation'")
+        .bind(&owner).bind(&session).bind(&tenant).fetch_all(pool.get()).await.unwrap();
+    assert!(
+        runs.iter().all(|id| scoped.contains(id)),
+        "model events inherit the admitted workspace"
     );
     let coverage:Vec<(String,String,i64,i64)>=sqlx::query_as("SELECT run_id,delivery_status,expected_models,expected_tools FROM agent_run_trace_coverage WHERE user_id=? AND session_id=? ORDER BY expected_tools DESC")
         .bind(&owner).bind(&session).fetch_all(pool.get()).await.unwrap();
@@ -722,6 +767,14 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
         assert_eq!(status, "available");
         assert_eq!(finish, "tool_calls");
     }
+    let projected: Vec<String> = sqlx::query_scalar(
+        "SELECT t.provider_tool_call_id FROM agent_tool_call_details t
+         JOIN agent_tool_model_results v ON t.user_id=v.user_id AND t.session_id=v.session_id AND t.event_id=v.event_id
+         WHERE t.user_id=? AND t.session_id=? AND
+         (v.model_result_status='same_as_result' OR (v.model_result_status='available' AND v.model_result IS NOT NULL))
+         ORDER BY t.provider_tool_call_id")
+        .bind(&owner).bind(&session).fetch_all(pool.get()).await.unwrap();
+    assert_eq!(projected, ["lookup-a", "lookup-b"]);
 }
 
 // Opt-in capacity probe. Use the same synthetic streaming endpoint, session
@@ -867,7 +920,17 @@ async fn db_call_capture_capacity() {
         worker.await.unwrap();
         let wall_us = start.elapsed().as_micros();
         let (models,bytes,inputs):(i64,i64,i64)=sqlx::query_as("SELECT COUNT(*),CAST(COALESCE(SUM(COALESCE(LENGTH(input_delta),0)+COALESCE(LENGTH(output_text),0)),0) AS SIGNED),COUNT(input_delta) FROM agent_model_call_details WHERE user_id=?").bind(&owner).fetch_one(pool.get()).await.unwrap();
-        let (calls,tool_bytes):(i64,i64)=sqlx::query_as("SELECT COUNT(*),CAST(COALESCE(SUM(COALESCE(LENGTH(arguments),0)+COALESCE(LENGTH(result),0)),0) AS SIGNED) FROM agent_tool_call_details WHERE user_id=?").bind(&owner).fetch_one(pool.get()).await.unwrap();
+        let (calls, tool_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), CAST(COALESCE(SUM(COALESCE(LENGTH(t.arguments),0)
+                + COALESCE(LENGTH(t.result),0) + COALESCE(LENGTH(v.model_result),0)),0) AS SIGNED)
+             FROM agent_tool_call_details t LEFT JOIN agent_tool_model_results v
+             ON t.user_id=v.user_id AND t.session_id=v.session_id AND t.event_id=v.event_id
+             WHERE t.user_id=?",
+        )
+        .bind(&owner)
+        .fetch_one(pool.get())
+        .await
+        .unwrap();
         let (attempts,wire):(i64,i64)=sqlx::query_as("SELECT COUNT(*),CAST(COALESCE(SUM(wire_bytes),0) AS SIGNED) FROM agent_model_attempts WHERE user_id=?").bind(&owner).fetch_one(pool.get()).await.unwrap();
         let complete:i64=sqlx::query_scalar("SELECT COUNT(*) FROM agent_run_trace_coverage WHERE user_id=? AND delivery_status='complete'").bind(&owner).fetch_one(pool.get()).await.unwrap();
         println!(
@@ -883,4 +946,27 @@ async fn db_call_capture_capacity() {
         assert_eq!(calls, expected * tools as i64);
         assert_eq!(inputs, if tier == "full" { models } else { 0 });
     }
+}
+
+#[test]
+fn executed_empty_result_survives_the_real_journal_projection() {
+    use astra_services::event_ingestion::{ToolCallDetail, TraceBodyStatus};
+    let record = astra_turn_core::headless_tool_journal::journal_record_executed_tool_call(
+        "empty".into(),
+        None,
+        1,
+        2,
+        "",
+        None,
+        None,
+        Some("{}".into()),
+    );
+    let detail = ToolCallDetail::from_record(&record, true);
+    assert_eq!(detail.result.status, TraceBodyStatus::Available);
+    assert_eq!(detail.result.bytes, Some(0));
+    assert_eq!(detail.result.text.as_deref(), Some(""));
+    assert_eq!(
+        ToolCallDetail::from_record(&record, false).result.status,
+        TraceBodyStatus::Disabled
+    );
 }

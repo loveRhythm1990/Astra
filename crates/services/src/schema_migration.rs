@@ -150,6 +150,25 @@ pub static CORE_SCHEMA_MIGRATIONS: &[CoreSchemaMigration] = &[
             ],
         }],
     },
+    CoreSchemaMigration {
+        version: "2026-12-27-v145",
+        mode: MigrationMode::Online,
+        steps: &[MigrationStep::CreateTable {
+            table: "agent_tool_model_results",
+            definition: &[
+                "`user_id` varchar(128) NOT NULL",
+                "`event_id` varchar(128) NOT NULL",
+                "`session_id` varchar(64) NOT NULL",
+                "`model_result` longtext DEFAULT NULL",
+                "`model_result_status` varchar(16) NOT NULL",
+                "`model_result_bytes` bigint DEFAULT NULL",
+                "`body_captured_at` datetime(6) DEFAULT NULL",
+                "PRIMARY KEY (`user_id`,`event_id`)",
+                "KEY `idx_tool_model_result_session` (`user_id`,`session_id`)",
+                "KEY `idx_tool_model_result_retention` (`body_captured_at`)",
+            ],
+        }],
+    },
 ];
 
 /// How a migration may run relative to live Server traffic.
