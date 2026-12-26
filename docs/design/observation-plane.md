@@ -505,10 +505,15 @@ The producer counts calls before queue admission. The worker reports each
 commit, rejection or uncertain outcome through its existing bounded receipt
 channel. After durable terminal settlement, the same execution owner records
 the result in `agent_run_trace_coverage`. There are at most 256 outstanding
-receipts per turn. Call submission never waits for a receipt. The post-terminal
-task allows up to three seconds for outstanding receipts, then records
-uncertainty. The `unresolved` count includes pending, unobservable and delivery-unknown calls. This wait can retain resident capacity and is part of the drain
-cost. A failed receipt write does not change the Run result.
+receipts per turn. Call submission never waits for a receipt. After durable
+settlement the owner drains ready receipts, then requests a flush for that
+session if receipts are still outstanding. A bounded, nonblocking hint
+shortens the batch deadline for pending events. It cannot bypass admission,
+retry backoff or a busy writer. A full hint channel leaves the regular
+scheduler in control. The post-terminal task allows up to three seconds for
+outstanding receipts, then records uncertainty. The `unresolved` count
+includes pending, unobservable and delivery-unknown calls. This wait can
+retain resident capacity and is part of the drain cost. A failed receipt write does not change the Run result.
 
 | Delivery state | Meaning |
 | --- | --- |

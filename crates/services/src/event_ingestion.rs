@@ -1502,6 +1502,7 @@ impl IngestionEvent {
 #[derive(Clone)]
 pub struct IngestionSender {
     tx: mpsc::Sender<IngestionEvent>,
+    flush_tx: mpsc::Sender<IngestionSessionKey>,
     admission: Arc<IngestionAdmission>,
     overflow_count: Arc<AtomicU64>,
     dropped_before_acceptance_count: Arc<AtomicU64>,
@@ -1529,6 +1530,19 @@ impl Drop for PendingDeferralGuard {
 }
 
 impl IngestionSender {
+    /// A terminal Run is waiting for accepted deliveries. Scheduling hints
+    /// are bounded and never change admission, retry or delivery semantics.
+    pub(crate) fn request_session_flush(&self, user: &str, session: &str) {
+        let Ok(permit) = self.flush_tx.try_reserve() else {
+            return;
+        };
+        permit.send(IngestionSessionKey {
+            user_id: user.to_owned(),
+            session_id: session.to_owned(),
+        });
+        self.scheduler_notify.notify_one();
+    }
+
     /// Whether content bodies must be withheld from events sent here.
     pub fn redact_content(&self) -> bool {
         self.redact_content
@@ -1550,6 +1564,7 @@ impl IngestionSender {
         let stats = Arc::new(Mutex::new(IngestionStats::default()));
         Self {
             tx,
+            flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(&config, stats),
             overflow_count: Arc::new(AtomicU64::new(0)),
             dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -1578,6 +1593,7 @@ impl IngestionSender {
         (
             Self {
                 tx,
+                flush_tx: mpsc::channel(1).0,
                 admission: IngestionAdmission::new(&config, stats),
                 overflow_count: Arc::new(AtomicU64::new(0)),
                 dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -2755,6 +2771,7 @@ impl Drop for BoundedIngestionDbConnection {
 /// The background worker that batches and flushes events to MatrixOne.
 pub struct EventIngestionWorker {
     rx: mpsc::Receiver<IngestionEvent>,
+    flush_rx: mpsc::Receiver<IngestionSessionKey>,
     pool: sqlx::Pool<sqlx::MySql>,
     config: IngestionConfig,
     stats: Arc<std::sync::Mutex<IngestionStats>>,
@@ -2839,6 +2856,7 @@ impl EventIngestionWorker {
             .saturating_sub(telemetry_channel_reserve_slots(config.channel_capacity))
             .max(1);
         let (tx, rx) = mpsc::channel(physical_channel_capacity);
+        let (flush_tx, flush_rx) = mpsc::channel(config.channel_capacity);
         let notify = Arc::new(tokio::sync::Notify::new());
         let scheduler_notify = Arc::new(tokio::sync::Notify::new());
         let pending_deferrals = Arc::new(AtomicUsize::new(0));
@@ -2861,6 +2879,7 @@ impl EventIngestionWorker {
         let trace_bodies = config.trace_bodies;
         let worker = Self {
             rx,
+            flush_rx,
             pool,
             config,
             stats,
@@ -2877,6 +2896,7 @@ impl EventIngestionWorker {
 
         let sender = IngestionSender {
             tx,
+            flush_tx,
             admission,
             overflow_count: Arc::new(AtomicU64::new(0)),
             dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -3250,6 +3270,7 @@ impl EventIngestionWorker {
         let mut in_flight = FuturesUnordered::<IngestionAttemptFuture>::new();
         let mut draining = false;
         let mut channel_drained = false;
+        let mut flush_requests = Vec::new();
 
         tracing::debug!(
             target: "astra_services::event_ingestion",
@@ -3259,6 +3280,14 @@ impl EventIngestionWorker {
 
         loop {
             let now = tokio::time::Instant::now();
+            // Take hints first, then drain the data channel. An already
+            // enqueued call must not miss a wake-up racing this iteration.
+            for _ in 0..self.config.channel_capacity {
+                let Ok(key) = self.flush_rx.try_recv() else {
+                    break;
+                };
+                flush_requests.push(key);
+            }
             // Observe already accepted work before choosing batch heads. This
             // bounded drain avoids dispatching a partial sparse head while its
             // dense tail is already in the channel, and avoids rescanning all
@@ -3278,6 +3307,15 @@ impl EventIngestionWorker {
                         draining = true;
                         break;
                     }
+                }
+            }
+            for key in flush_requests.drain(..) {
+                if let Some(queue) = sessions.get_mut(&key)
+                    && !queue.pending.is_empty()
+                {
+                    // A flush hint only shortens the sparse batch deadline.
+                    // In-flight heads, retry backoff and fairness stay intact.
+                    queue.flush_deadline = Some(now);
                 }
             }
             self.promote_due_sessions(&mut sessions, &mut ready, now, draining);
@@ -3965,6 +4003,7 @@ mod tests {
         .normalized();
         IngestionSender {
             tx,
+            flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(
                 &config,
                 Arc::new(Mutex::new(IngestionStats::default())),
@@ -4437,6 +4476,7 @@ mod tests {
         let (_tx, rx) = mpsc::channel(1);
         let worker = EventIngestionWorker {
             rx,
+            flush_rx: mpsc::channel(1).1,
             pool: dummy_pool(),
             config: IngestionConfig {
                 batch_size: 100,
@@ -4726,6 +4766,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let sender = IngestionSender {
             tx,
+            flush_tx: mpsc::channel(1).0,
             admission,
             overflow_count: Arc::new(AtomicU64::new(0)),
             dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -6366,6 +6407,7 @@ mod tests {
         .normalized();
         let worker = EventIngestionWorker {
             rx,
+            flush_rx: mpsc::channel(1).1,
             pool: dummy_pool(),
             config: config.clone(),
             stats: Arc::clone(&stats),
@@ -6375,6 +6417,7 @@ mod tests {
         };
         let sender = IngestionSender {
             tx,
+            flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(&config, Arc::clone(&stats)),
             overflow_count: Arc::new(AtomicU64::new(0)),
             dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -6437,6 +6480,7 @@ mod tests {
         let stats = Arc::new(std::sync::Mutex::new(IngestionStats::default()));
         let worker = EventIngestionWorker {
             rx,
+            flush_rx: mpsc::channel(1).1,
             pool: dummy_pool(),
             config: IngestionConfig {
                 max_retries: 1,
@@ -6499,6 +6543,7 @@ mod tests {
         let stats = Arc::new(std::sync::Mutex::new(IngestionStats::default()));
         let worker = EventIngestionWorker {
             rx,
+            flush_rx: mpsc::channel(1).1,
             pool: dummy_pool(),
             config: IngestionConfig::default().normalized(),
             stats: Arc::clone(&stats),

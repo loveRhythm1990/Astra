@@ -35,11 +35,17 @@ impl Coverage {
         self.unresolved -= 1;
     }
 
-    async fn settle(&mut self) {
+    async fn settle(&mut self, sender: &IngestionSender, user: &str, session: &str) {
         let Some((sink, mut reports)) = self.reports.take() else {
             return;
         };
         drop(sink);
+        while let Ok(report) = reports.try_recv() {
+            self.account(report.terminal);
+        }
+        if self.unresolved != 0 {
+            sender.request_session_flush(user, session);
+        }
         // Outstanding permits keep the channel open. A stuck writer must
         // not indefinitely retain the post-terminal cleanup task.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -98,7 +104,7 @@ impl TurnEventBuffer {
         run: &str,
         generation: u64,
     ) -> Result<(), sqlx::Error> {
-        let Some((owner, bound_session, bound_generation, _)) = &self.trace_ingestion else {
+        let Some((owner, bound_session, bound_generation, sender)) = &self.trace_ingestion else {
             return Ok(());
         };
         if self.scope_rejected
@@ -112,7 +118,7 @@ impl TurnEventBuffer {
         if c.run.as_deref() != Some(run) {
             return Ok(());
         }
-        c.settle().await;
+        c.settle(sender, user, session).await;
         let status = if c.rejected != 0 {
             "incomplete"
         } else if c.invalid || c.unresolved != 0 || generation > 1 {

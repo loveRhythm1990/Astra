@@ -773,3 +773,40 @@ async fn outstanding_delivery_at_settlement_is_counted_as_unresolved() {
     delete_session(&shared, &owner).await;
     assert_eq!(result, ("unknown".into(), 1, 0, 1));
 }
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn run_settlement_flushes_a_sparse_call_before_the_normal_batch_deadline() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "settle-sparse").await;
+    let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+        pool.clone(),
+        IngestionConfig {
+            flush_interval_secs: 300,
+            ..Default::default()
+        },
+    );
+    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+    buffer
+        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+        .unwrap();
+    buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
+    sqlx::query("UPDATE agent_runs SET terminal_at=NOW(6),run_generation=1,status='completed' WHERE user_id=? AND run_id=?")
+        .bind(&owner.user_id).bind(&owner.run_id).execute(pool).await.unwrap();
+    buffer
+        .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+        .await
+        .unwrap();
+    // No shutdown or unrelated traffic should be required for a sparse Run.
+    let result: (String,i64,i64) = sqlx::query_as(
+        "SELECT delivery_status,expected_models,unresolved FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?")
+        .bind(&owner.user_id).bind(&owner.run_id).fetch_one(pool).await.unwrap();
+    let model = owner.count(pool, "agent_model_call_details").await;
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    delete_session(&shared, &owner).await;
+    assert_eq!(result, ("complete".into(), 1, 0));
+    assert_eq!(model, 1);
+}
