@@ -210,6 +210,8 @@ impl ProviderAttemptObserver for RunScopedProviderObserver {
                 index,
                 (
                     ProviderAttemptObservation {
+                        http_status: None,
+                        upstream_request_id: None,
                         request: ProviderRequestObservation::from_wire(
                             uuid::Uuid::new_v4().to_string(),
                             index,
@@ -304,6 +306,22 @@ impl ProviderAttemptObserver for RunScopedProviderObserver {
             .get_mut(&index)
         {
             observed.merge(presence);
+        }
+    }
+
+    fn note_http_response(&self, index: u32, status: u16, request_id: Option<&str>) {
+        if let Some((fact, _, _)) = self
+            .attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&index)
+        {
+            fact.http_status = Some(status);
+            fact.upstream_request_id = request_id
+                .filter(|id| {
+                    !id.is_empty() && id.len() <= 512 && id.bytes().all(|b| b.is_ascii_graphic())
+                })
+                .map(str::to_owned);
         }
     }
 

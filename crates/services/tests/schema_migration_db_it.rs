@@ -523,7 +523,12 @@ async fn upgrade_in_place_keeps_sessions_and_matches_fresh_schema() {
         let unknown = ensure_core_schema(&old.settings, &bootstrap_catalog())
             .await
             .expect_err("shipped chain does not contain the synthetic migration");
-        assert!(unknown.to_string().contains("was changed after it was applied"), "{unknown}");
+        assert!(
+            unknown
+                .to_string()
+                .contains("was changed after it was applied"),
+            "{unknown}"
+        );
         assert_eq!(ledger(&old).await.len(), 1);
     })
     .await;
@@ -536,54 +541,55 @@ async fn shipped_chain_upgrades_the_baseline_online_and_matches_fresh_schema() {
 
     let fresh = fresh_database("ship_new").await;
     let old = fresh_database("ship_old").await;
-    const INTRODUCED: [&str; 3] = [
-        "agent_tool_call_details",
-        "agent_model_call_details",
-        "agent_model_attempts",
-    ];
-    for table in INTRODUCED {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE `{table}`")))
-            .execute(&old.pool)
+    with_two_dbs(fresh, old, |fresh, old| async move {
+        const INTRODUCED: [&str; 4] = [
+            "agent_run_trace_coverage",
+            "agent_tool_call_details",
+            "agent_model_call_details",
+            "agent_model_attempts",
+        ];
+        for table in INTRODUCED {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE `{table}`")))
+                .execute(&old.pool)
+                .await
+                .expect("drop a table the baseline does not have");
+        }
+        edit_manifest(&old, |tables| {
+            tables.retain(|table| !INTRODUCED.contains(&table.name.as_str()))
+        })
+        .await;
+        set_contract(&old, CORE_SCHEMA_BASELINE_VERSION).await;
+        let session_id = format!("shipped-{}", uuid::Uuid::new_v4().simple());
+        insert_session(&old, &session_id).await;
+
+        // Creating a table is online: no operator opt-in is needed.
+        ensure_core_schema(&old.settings, &bootstrap_catalog())
             .await
-            .expect("drop a table the baseline does not have");
-    }
-    edit_manifest(&old, |tables| {
-        tables.retain(|table| !INTRODUCED.contains(&table.name.as_str()))
+            .expect("upgrade the baseline with the shipped chain");
+
+        assert_eq!(contract(&old).await, CORE_SCHEMA_CONTRACT_VERSION);
+        let shipped = core_schema_chain().migrations;
+        assert_eq!(
+            ledger(&old).await,
+            shipped
+                .iter()
+                .map(|migration| (
+                    migration.version.to_string(),
+                    migration.checksum(),
+                    migration.mode.as_str().to_string()
+                ))
+                .collect::<Vec<_>>()
+        );
+        for table in INTRODUCED {
+            assert!(table_present(&old, table).await, "{table}");
+        }
+        assert_eq!(schema_shape(&old).await, schema_shape(&fresh).await);
+        assert_eq!(
+            session_events(&old, &session_id).await,
+            Some(("kept across upgrade".to_string(), 7)),
+        );
     })
     .await;
-    set_contract(&old, CORE_SCHEMA_BASELINE_VERSION).await;
-    let session_id = format!("shipped-{}", uuid::Uuid::new_v4().simple());
-    insert_session(&old, &session_id).await;
-
-    // Creating a table is online: no operator opt-in is needed.
-    ensure_core_schema(&old.settings, &bootstrap_catalog())
-        .await
-        .expect("upgrade the baseline with the shipped chain");
-
-    assert_eq!(contract(&old).await, CORE_SCHEMA_CONTRACT_VERSION);
-    let shipped = core_schema_chain().migrations;
-    assert_eq!(
-        ledger(&old).await,
-        shipped
-            .iter()
-            .map(|migration| (
-                migration.version.to_string(),
-                migration.checksum(),
-                migration.mode.as_str().to_string()
-            ))
-            .collect::<Vec<_>>()
-    );
-    for table in INTRODUCED {
-        assert!(table_present(&old, table).await, "{table}");
-    }
-    assert_eq!(schema_shape(&old).await, schema_shape(&fresh).await);
-    assert_eq!(
-        session_events(&old, &session_id).await,
-        Some(("kept across upgrade".to_string(), 7)),
-    );
-
-    drop_database(old).await;
-    drop_database(fresh).await;
 }
 
 #[tokio::test]

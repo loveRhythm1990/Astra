@@ -360,6 +360,8 @@ pub const TRACE_BODY_MAX_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceBodyStatus {
+    /// Credential or private fields were withheld.
+    Redacted,
     /// The complete body is stored.
     Available,
     /// A prefix is stored; `bytes` is the original length.
@@ -379,6 +381,7 @@ pub enum TraceBodyStatus {
 impl TraceBodyStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Redacted => "redacted",
             Self::Available => "available",
             Self::Truncated => "truncated",
             Self::Artifact => "artifact",
@@ -399,7 +402,7 @@ pub struct TraceBody {
 }
 
 impl TraceBody {
-    fn of(status: TraceBodyStatus, bytes: Option<u64>) -> Self {
+    pub(crate) fn of(status: TraceBodyStatus, bytes: Option<u64>) -> Self {
         Self {
             text: None,
             status,
@@ -407,25 +410,53 @@ impl TraceBody {
         }
     }
 
-    fn captured(text: &str, capture: bool) -> Self {
+    /// Apply the deployment body policy while the producer still borrows
+    /// the response. With capture off only the byte length is retained.
+    pub fn captured(text: &str, capture: bool) -> Self {
         let bytes = Some(text.len() as u64);
         if !capture {
             return Self::of(TraceBodyStatus::Disabled, bytes);
         }
-        if text.len() <= TRACE_BODY_MAX_BYTES {
-            return Self {
-                text: Some(text.to_owned()),
-                status: TraceBodyStatus::Available,
-                bytes,
+        use astra_text_utils::credential_redaction::{
+            redact_credentials_for_display_streaming,
+            redact_credentials_in_json_with_embedded_json, redact_unparsed_credential_json,
+        };
+
+        let end = text.floor_char_boundary(TRACE_BODY_MAX_BYTES);
+        let (body, status) = if end < text.len() {
+            // The boundary can split a credential or a structured field.
+            // Never publish a partial secret by inspecting a prefix as a complete value.
+            let Ok((mut preview, 0)) =
+                redact_credentials_for_display_streaming(&text[..end], TRACE_BODY_MAX_BYTES)
+            else {
+                return Self::of(TraceBodyStatus::Redacted, bytes);
             };
+            if redact_unparsed_credential_json(&mut preview, true) != 0 {
+                return Self::of(TraceBodyStatus::Redacted, bytes);
+            }
+            // Both plaintext and incomplete JSON have already been scanned.
+            // Only a potentially encoded JSON value needs recursive inspection.
+            if !preview.trim_start().starts_with(['{', '[', '"']) {
+                return Self {
+                    text: Some(preview),
+                    status: TraceBodyStatus::Truncated,
+                    bytes,
+                };
+            }
+            (preview, TraceBodyStatus::Truncated)
+        } else {
+            (text.to_owned(), TraceBodyStatus::Available)
+        };
+        let mut value = Value::String(body);
+        if redact_credentials_in_json_with_embedded_json(&mut value) != 0 {
+            return Self::of(TraceBodyStatus::Redacted, bytes);
         }
-        let mut end = TRACE_BODY_MAX_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let Value::String(body) = value else {
+            return Self::of(TraceBodyStatus::Redacted, bytes);
+        };
         Self {
-            text: Some(text[..end].to_owned()),
-            status: TraceBodyStatus::Truncated,
+            text: Some(body),
+            status,
             bytes,
         }
     }
@@ -550,7 +581,11 @@ impl ToolCallDetail {
                 .error_kind
                 .and_then(|kind| serde_json::to_value(kind).ok())
                 .and_then(|kind| kind.as_str().map(str::to_owned)),
-            error_message: record.error.clone().filter(|_| capture_bodies),
+            error_message: record
+                .error
+                .as_deref()
+                .filter(|_| capture_bodies)
+                .map(bounded_error_message),
             arguments,
             result,
             batch_id: record.batch_id.clone(),
@@ -563,14 +598,24 @@ impl ToolCallDetail {
 const MODEL_ERROR_MESSAGE_MAX_BYTES: usize = 4 * 1024;
 
 fn bounded_error_message(message: &str) -> String {
-    if message.len() <= MODEL_ERROR_MESSAGE_MAX_BYTES {
-        return message.to_owned();
+    let end = message.floor_char_boundary(MODEL_ERROR_MESSAGE_MAX_BYTES);
+    let mut value = Value::String(message[..end].to_owned());
+    if let Value::String(text) = &mut value
+        && end < message.len()
+        && astra_text_utils::credential_redaction::redact_unparsed_credential_json(text, true) > 0
+    {
+        return "[REDACTED]".into();
     }
-    let mut end = MODEL_ERROR_MESSAGE_MAX_BYTES;
-    while !message.is_char_boundary(end) {
-        end -= 1;
+    if astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
+        &mut value,
+    ) > 0
+    {
+        return "[REDACTED]".into();
     }
-    message[..end].to_owned()
+    match value {
+        Value::String(text) => text,
+        _ => "[REDACTED]".into(),
+    }
 }
 
 /// Token lanes of one invocation or attempt. `None` is unknown, never zero.
@@ -638,6 +683,9 @@ pub struct ModelToolCall {
 /// One physical provider request of an invocation, as Astra observed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelAttemptDetail {
+    pub http_status: Option<u16>,
+    pub upstream_request_id: Option<String>,
+
     pub attempt_index: u32,
     /// Astra's per-request id; never sent to the provider.
     pub request_id: String,
@@ -678,6 +726,7 @@ pub struct ModelCallDetail {
     pub duration_ms: u64,
     pub tool_calls: Vec<ModelToolCall>,
     pub output: TraceBody,
+    pub input: TraceBody,
     pub attempts: Vec<ModelAttemptDetail>,
 }
 
@@ -685,7 +734,7 @@ impl ModelCallDetail {
     /// Whether this invocation stores any body text that the retention
     /// window must later clear.
     pub fn holds_body(&self) -> bool {
-        self.output.text.is_some() || self.error_message.is_some()
+        self.output.text.is_some() || self.input.text.is_some() || self.error_message.is_some()
     }
 
     pub fn failed_attempt_count(&self) -> usize {
@@ -737,7 +786,8 @@ pub struct ModelInvocationRecord {
     pub duration_ms: u64,
     pub tool_calls: Vec<ModelToolCall>,
     /// Visible output text. Reasoning is never recorded.
-    pub output_text: Option<String>,
+    pub output: Option<TraceBody>,
+    pub input: Option<TraceBody>,
     pub attempts: Vec<ModelAttemptDetail>,
     pub created_at: String,
 }
@@ -778,8 +828,9 @@ impl IngestionEvent {
             record.status.as_str(),
             record.duration_ms
         );
-        let output = match record.output_text.as_deref() {
-            Some(text) => TraceBody::captured(text, capture_bodies),
+        let output = match record.output {
+            Some(body) if capture_bodies => body,
+            Some(body) => TraceBody::of(TraceBodyStatus::Disabled, body.bytes),
             None => TraceBody::of(TraceBodyStatus::NotApplicable, None),
         };
         let attempts = record
@@ -813,6 +864,10 @@ impl IngestionEvent {
             duration_ms: record.duration_ms,
             tool_calls: record.tool_calls,
             output,
+            input: record
+                .input
+                .filter(|_| capture_bodies)
+                .unwrap_or_else(|| TraceBody::of(TraceBodyStatus::Disabled, None)),
             attempts,
         };
         Self {
@@ -1340,6 +1395,9 @@ impl IngestionEvent {
                     );
                 }
                 metadata.insert("tool_name".into(), Value::String(tool_name.clone()));
+                if let Some(round) = tc.round.or(event.round) {
+                    metadata.insert("round".into(), Value::from(round));
+                }
                 metadata.insert("tool_call_id".into(), Value::String(tool_call_id));
                 if synthetic_tool_call_id {
                     // Reflection keeps this stable local reference, but it is
@@ -2311,6 +2369,7 @@ struct IngestionEventInsertValues<'a> {
     tool_call_id: Option<String>,
     meta_tool_name: Option<String>,
     meta_duration_ms: Option<i32>,
+    round_index: Option<i64>,
     token_input: Option<i64>,
     token_output: Option<i64>,
     token_total: Option<i64>,
@@ -2359,6 +2418,14 @@ impl<'a> IngestionEventInsertValues<'a> {
                 .flatten()
         });
         let meta_duration_ms = metadata_duration_ms(metadata);
+        let round_index = if event.model_call_detail.is_some() || event.tool_call_detail.is_some() {
+            metadata
+                .and_then(|value| value.get("round")?.as_u64())
+                .and_then(|round| u32::try_from(round).ok())
+                .map(i64::from)
+        } else {
+            None
+        };
         Ok(Self {
             event,
             tenant_id: None,
@@ -2369,6 +2436,7 @@ impl<'a> IngestionEventInsertValues<'a> {
             tool_call_id,
             meta_tool_name,
             meta_duration_ms,
+            round_index,
             token_input: token_fields.token_input,
             token_output: token_fields.token_output,
             token_total: token_fields.token_total,
@@ -2376,7 +2444,7 @@ impl<'a> IngestionEventInsertValues<'a> {
         })
     }
 
-    fn nullable_shape(&self) -> [bool; 17] {
+    fn nullable_shape(&self) -> [bool; 18] {
         [
             self.event.content.is_some(),
             self.token_usage_json.is_some(),
@@ -2394,6 +2462,7 @@ impl<'a> IngestionEventInsertValues<'a> {
             self.event.run_id.is_some(),
             self.event.parent_run_id.is_some(),
             self.event.turn_seq.is_some(),
+            self.round_index.is_some(),
             self.tenant_id.is_some(),
         ]
     }
@@ -2510,7 +2579,7 @@ const INGESTION_EVENT_INSERT_PREFIX: &str = "INSERT IGNORE INTO agent_events \
       created_at, parent_event_id, causal_chain_id, \
       tool_call_id, meta_tool_name, meta_duration_ms, \
       token_input, token_output, token_total, payload_hash, \
-      ingestion_write_id, run_id, parent_run_id, turn_seq, tenant_id) ";
+      ingestion_write_id, run_id, parent_run_id, turn_seq, round_index, tenant_id) ";
 
 async fn insert_ingestion_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
@@ -2548,6 +2617,7 @@ async fn insert_ingestion_rows(
             .push_bind(&event.run_id)
             .push_bind(&event.parent_run_id)
             .push_bind(event.turn_seq.map(i64::from))
+            .push_bind(values.round_index)
             .push_bind(values.tenant_id);
     });
     builder.push(matrixone_null_shape_comment(
@@ -3597,6 +3667,20 @@ impl EventIngestionWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_bodies_withhold_credentials_in_structured_and_truncated_values() {
+        let embedded = serde_json::json!({"password": "synthetic-only"}).to_string();
+        let body = TraceBody::captured(&embedded, true);
+        assert_eq!(body.status, TraceBodyStatus::Redacted);
+        assert!(body.text.is_none());
+        assert_eq!(bounded_error_message(&embedded), "[REDACTED]");
+        let oversized =
+            serde_json::json!({"password":"x".repeat(TRACE_BODY_MAX_BYTES)}).to_string();
+        let preview = TraceBody::captured(&oversized, true);
+        assert_eq!(preview.status, TraceBodyStatus::Redacted);
+        assert!(preview.text.is_none());
+    }
 
     #[test]
     fn trace_bodies_switch_is_off_unless_explicitly_enabled() {

@@ -1617,6 +1617,9 @@ impl ProviderRequestObservation {
 /// One physical request and its terminal fact, when observed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProviderAttemptObservation {
+    pub http_status: Option<u16>,
+    pub upstream_request_id: Option<String>,
+
     pub request: ProviderRequestObservation,
     /// Runtime transport observation for this physical attempt. Admission and
     /// dispatch are separate facts; one retry starting transport must not make
@@ -1882,6 +1885,9 @@ pub(crate) trait ProviderAttemptObserver: Send + Sync {
     ) {
     }
 
+    /// Response headers remain observable even on interrupted streams.
+    fn note_http_response(&self, _index: u32, _status: u16, _request_id: Option<&str>) {}
+
     /// Synchronous boundary when the HTTP send future is first polled.
     /// Durable diagnostics use it to distinguish an admitted plan from a
     /// request that actually crossed into transport execution.
@@ -2056,6 +2062,10 @@ impl ProviderAttemptObserver for ControlledProviderAttemptObserver<'_> {
         presence: crate::turn::token_usage::TokenUsagePresence,
     ) {
         self.inner.note_usage_presence(attempt_index, presence);
+    }
+
+    fn note_http_response(&self, index: u32, status: u16, request_id: Option<&str>) {
+        self.inner.note_http_response(index, status, request_id);
     }
 
     fn note_dispatch_started(&self, attempt_index: u32) {
@@ -6919,6 +6929,9 @@ async fn call_prepared_llm_attempts(
         );
         let request_id = provider_request_id.as_deref();
         let status = response.status().as_u16();
+        if let (Some(observer), Some(index)) = (attempt_observer, observed_attempt) {
+            observer.note_http_response(index, status, request_id);
+        }
         let with_response_evidence =
             |error| attach_provider_response_details(error, status, request_id);
         if response.status().is_success() {
@@ -9777,6 +9790,9 @@ async fn call_llm_nonstream_attempts(
     };
     let status = resp.status();
     let request_id = llm_attempt.received_response(&resp, provider, &route, None);
+    if let (Some(observer), Some(index)) = (attempt_observer, observed_attempt) {
+        observer.note_http_response(index, status.as_u16(), request_id.as_deref());
+    }
     if !status.is_success() {
         let status = status.as_u16();
         let html_response = provider_error_response_is_html(resp.headers());

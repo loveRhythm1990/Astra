@@ -12,7 +12,7 @@
 use astra_services::auth::session::{DatabaseSessionService, SessionService};
 use astra_services::event_ingestion::{
     EventIngestionWorker, IngestionConfig, ModelAttemptDetail, ModelCallStatus,
-    ModelInvocationRecord, ModelToolCall, ModelUsage,
+    ModelInvocationRecord, ModelToolCall, ModelUsage, TraceBody,
 };
 use astra_services::session_journal::{
     LlmRoundRecord, ToolCallDisposition, ToolCallRecord, TurnEventBuffer,
@@ -128,7 +128,8 @@ impl Owner {
                 provider_tool_call_id: Some("call_search_1".into()),
                 name: "search".into(),
             }],
-            output_text: Some(String::new()),
+            input: None,
+            output: Some(TraceBody::captured("", true)),
             attempts,
             created_at: "2026-12-25T00:00:00Z".into(),
         }
@@ -154,6 +155,8 @@ fn attempt(
 ) -> ModelAttemptDetail {
     ModelAttemptDetail {
         attempt_index: index,
+        http_status: Some(if status == "succeeded" { 200 } else { 429 }),
+        upstream_request_id: None,
         request_id: format!("request-{index}"),
         protocol: "openai_compatible".into(),
         request_hash: "0".repeat(64),
@@ -226,7 +229,7 @@ async fn an_invocation_keeps_each_attempt_and_its_tool_calls_link_to_it() {
         .await;
 
     let invocation = sqlx::query(
-        "SELECT e.event_id, e.event_type, e.run_id, e.llm_model_used, e.token_input, \
+        "SELECT e.event_id, e.event_type, e.run_id, e.llm_model_used, e.token_input, e.round_index, e.turn_seq, \
                 d.status, d.finish_reason, d.usage_status, d.input_tokens, d.output_tokens, \
                 d.cache_read_tokens, d.attempt_count, d.failed_attempt_count, \
                 d.first_attempt_error_kind, d.last_attempt_error_kind, d.tool_call_count, \
@@ -242,6 +245,8 @@ async fn an_invocation_keeps_each_attempt_and_its_tool_calls_link_to_it() {
     .await
     .expect("one model invocation with its detail");
     let invocation_id: String = invocation.get("event_id");
+    assert_eq!(invocation.get::<i64, _>("round_index"), 0);
+    assert_eq!(invocation.get::<i64, _>("turn_seq"), 1);
     assert_eq!(
         invocation.get::<String, _>("event_type"),
         "model_invocation"
@@ -324,8 +329,8 @@ async fn an_invocation_keeps_each_attempt_and_its_tool_calls_link_to_it() {
     );
     assert!(attempts[1].get::<bool, _>("dispatch_started"));
 
-    let parent: String = sqlx::query_scalar(
-        "SELECT parent_event_id FROM agent_events \
+    let (parent, round, turn): (String, i64, i64) = sqlx::query_as(
+        "SELECT parent_event_id, round_index, turn_seq FROM agent_events \
          WHERE user_id = ? AND session_id = ? AND event_type = 'tool_call_completed'",
     )
     .bind(&owner.user_id)
@@ -333,6 +338,7 @@ async fn an_invocation_keeps_each_attempt_and_its_tool_calls_link_to_it() {
     .fetch_one(&pool)
     .await
     .expect("tool terminal parent");
+    assert_eq!((round, turn), (0, 1));
     assert_eq!(
         parent, invocation_id,
         "the tool call links to the invocation that requested it"
@@ -382,7 +388,7 @@ async fn bodies_are_disabled_by_default_and_expire_after_the_window() {
     failed.status = ModelCallStatus::Failed;
     failed.error_kind = Some("rate_limit".into());
     failed.error_message = Some("provider 429".into());
-    failed.output_text = Some("partial answer".into());
+    failed.output = Some(TraceBody::captured("partial answer", true));
     disabled
         .ingest(
             &pool,
@@ -422,7 +428,7 @@ async fn bodies_are_disabled_by_default_and_expire_after_the_window() {
 
     let old = Owner::create(&pool, "model-details-old").await;
     let mut answered = old.invocation(0, retried_attempts());
-    answered.output_text = Some("final answer".into());
+    answered.output = Some(TraceBody::captured("final answer", true));
     old.ingest(&pool, true, vec![answered], Vec::new()).await;
     for table in ["agent_model_call_details", "agent_model_attempts"] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -468,4 +474,269 @@ async fn bodies_are_disabled_by_default_and_expire_after_the_window() {
 
     delete_session(&shared, &disabled).await;
     delete_session(&shared, &old).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn trace_coverage_distinguishes_a_committed_retry_from_a_rejected_delivery() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    for (limit, status, rejected) in [(1024, "incomplete", 1_i64), (65536, "complete", 0)] {
+        let owner = Owner::create(pool, "coverage").await;
+        let (sender, shutdown, _, handle) = EventIngestionWorker::spawn(
+            pool.clone(),
+            IngestionConfig {
+                trace_bodies: true,
+                max_event_bytes: limit,
+                ..Default::default()
+            },
+        );
+        let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+        buffer
+            .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+            .unwrap();
+        let mut record = owner.invocation(0, retried_attempts());
+        record.output = Some(TraceBody::captured(&"x".repeat(1025), true));
+        buffer.record_model_invocation(record);
+        shutdown.signal();
+        sender.shutdown();
+        handle.await.unwrap();
+        sqlx::query("UPDATE agent_runs SET terminal_at=now(6), run_generation=1, status='completed' WHERE user_id=? AND run_id=?")
+            .bind(&owner.user_id).bind(&owner.run_id).execute(pool).await.unwrap();
+        buffer
+            .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+            .await
+            .unwrap();
+        let receipt: (String,i64,i64,i64) = sqlx::query_as(
+            "SELECT delivery_status, expected_models, rejected, unresolved FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?")
+            .bind(&owner.user_id).bind(&owner.run_id).fetch_one(pool).await.unwrap();
+        assert_eq!(receipt, (status.into(), 1, rejected, 0));
+        delete_session(&shared, &owner).await;
+        assert_eq!(owner.count(pool, "agent_run_trace_coverage").await, 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn authorized_input_deltas_round_trip_and_missing_or_expired_ancestors_fail_closed() {
+    use astra_services::event_ingestion::{IngestionEvent, TRACE_BODY_MAX_BYTES, TraceBodyStatus};
+    use astra_services::session_journal::{ModelInputError, reconstruct_model_input};
+    use serde_json::json;
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "trace-input").await;
+    let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+        pool.clone(),
+        IngestionConfig {
+            trace_bodies: true,
+            ..Default::default()
+        },
+    );
+    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+    let first = json!({"messages":[{"role":"system","content":"synthetic rules"},{"role":"user","content":"turn one"}],"tools":[{"type":"function","function":{"name":"lookup"}}]});
+    assert_eq!(
+        buffer
+            .capture_model_input(&owner.run_id, "off", first.clone())
+            .status,
+        TraceBodyStatus::Disabled
+    );
+    buffer
+        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+        .unwrap();
+    let mut second = first.clone();
+    second["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"assistant","content":"reply"}));
+    let mut ids = Vec::new();
+    for (index, request) in [first.clone(), second.clone()].into_iter().enumerate() {
+        let mut record = owner.invocation(index as u32, retried_attempts());
+        let id = IngestionEvent::model_invocation_event_id(&record, &owner.session_id);
+        let input = buffer.capture_model_input(&owner.run_id, &id, request);
+        assert_eq!(input.status, TraceBodyStatus::Available);
+        if index == 1 {
+            let delta: serde_json::Value =
+                serde_json::from_str(input.text.as_ref().unwrap()).unwrap();
+            assert_eq!(
+                delta["request"]["messages"],
+                json!([{"role":"assistant","content":"reply"}])
+            );
+            assert!(delta["request"]["tools"].is_null());
+        }
+        ids.push(id);
+        record.input = Some(input);
+        buffer.record_model_invocation(record);
+    }
+    let private=buffer.capture_model_input(&owner.run_id,"redacted",json!({"messages":[{"role":"assistant","content":"visible","reasoning_content":"withheld"}],"tools":[]}));
+    assert_eq!(private.status, TraceBodyStatus::Redacted);
+    assert!(!private.text.unwrap().contains("withheld"));
+    let oversized = buffer.capture_model_input(
+        &owner.run_id,
+        "large",
+        json!({"messages":[{"role":"user","content":"x".repeat(TRACE_BODY_MAX_BYTES)}],"tools":[]}),
+    );
+    assert_eq!(oversized.status, TraceBodyStatus::Truncated);
+    assert!(oversized.text.is_none());
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    let rows:Vec<(String,String)>=sqlx::query_as("SELECT event_id,input_delta FROM agent_model_call_details WHERE user_id=? AND session_id=?")
+        .bind(&owner.user_id).bind(&owner.session_id).fetch_all(pool).await.unwrap();
+    let mut records = rows
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(reconstruct_model_input(&ids[0], &records), Ok(first));
+    assert_eq!(reconstruct_model_input(&ids[1], &records), Ok(second));
+    let original = records.remove(&ids[0]).unwrap();
+    for bad in [
+        None,
+        Some(original.replace("turn one", "different")),
+        Some("[]".into()),
+    ] {
+        if let Some(value) = bad {
+            records.insert(ids[0].clone(), value);
+        }
+        assert_eq!(
+            reconstruct_model_input(&ids[1], &records),
+            Err(ModelInputError::InvalidReference)
+        );
+    }
+    sqlx::query("UPDATE agent_model_call_details SET body_captured_at=DATE_SUB(NOW(6),INTERVAL 30 DAY) WHERE user_id=?")
+        .bind(&owner.user_id).execute(pool).await.unwrap();
+    astra_services::storage::expire_agent_model_call_bodies(pool, 15, 100)
+        .await
+        .unwrap();
+    let status:(String,Option<String>)=sqlx::query_as("SELECT input_status,input_delta FROM agent_model_call_details WHERE user_id=? AND event_id=?")
+        .bind(&owner.user_id).bind(&ids[0]).fetch_one(pool).await.unwrap();
+    assert_eq!(status, ("expired".into(), None));
+    delete_session(&shared, &owner).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn queue_pressure_and_write_failure_do_not_turn_success_into_complete_evidence() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    for fail_write in [false, true] {
+        let owner = Owner::create(pool, "trace-loss").await;
+        let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+        if fail_write {
+            // The writer has no connection. The Run owner still has its own
+            // healthy pool for terminal settlement.
+            let writer = sqlx::mysql::MySqlPoolOptions::new()
+                .connect_lazy_with((*pool.connect_options()).clone());
+            writer.close().await;
+            let (sender, shutdown, stats, worker) = EventIngestionWorker::spawn(
+                writer,
+                IngestionConfig {
+                    batch_size: 1,
+                    max_retries: 1,
+                    ..Default::default()
+                },
+            );
+            buffer
+                .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+                .unwrap();
+            buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
+            sender.shutdown();
+            shutdown.signal();
+            worker.await.unwrap();
+            let snapshot = stats.lock().unwrap().clone();
+            assert!(snapshot.errors > 0 || snapshot.events_abandoned_shutdown > 0);
+        } else {
+            // No consumer can release the first reservation until we drop it.
+            let (sender, receiver) = astra_services::event_ingestion::IngestionSender::for_tests(1);
+            buffer
+                .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+                .unwrap();
+            for i in 0..3 {
+                buffer.record_model_invocation(owner.invocation(i, retried_attempts()));
+            }
+            assert!(sender.dropped_before_acceptance_count() > 0);
+            drop(receiver);
+        }
+        sqlx::query("UPDATE agent_runs SET terminal_at=NOW(6),run_generation=1,status='completed' WHERE user_id=? AND run_id=?")
+            .bind(&owner.user_id).bind(&owner.run_id).execute(pool).await.unwrap();
+        buffer
+            .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+            .await
+            .unwrap();
+        let (status,receipt,lost):(String,String,i64)=sqlx::query_as(
+            "SELECT r.status,c.delivery_status,c.rejected+c.unresolved
+             FROM agent_runs r JOIN agent_run_trace_coverage c ON r.user_id=c.user_id AND r.run_id=c.run_id
+             WHERE r.user_id=? AND r.run_id=?")
+            .bind(&owner.user_id).bind(&owner.run_id).fetch_one(pool).await.unwrap();
+        assert_eq!(status, "completed");
+        assert!(matches!(receipt.as_str(), "unknown" | "incomplete"));
+        assert!(lost > 0);
+        assert_eq!(owner.count(pool, "agent_model_call_details").await, 0);
+        delete_session(&shared, &owner).await;
+    }
+}
+
+// A separate body-size sweep avoids making the normal integration fixtures
+// large. Timings cover producer admission and persistence through worker drain.
+#[tokio::test]
+#[ignore = "explicit ASTRA_TRACE_SAMPLES with disposable MatrixOne"]
+async fn measure_large_tool_capture() {
+    use astra_services::event_ingestion::TRACE_BODY_MAX_BYTES;
+    let Ok(samples) = std::env::var("ASTRA_TRACE_SAMPLES") else {
+        return;
+    };
+    let samples: usize = samples.parse().unwrap();
+    assert!(samples > 0);
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    for bodies in [false, true] {
+        let owner = Owner::create(pool, "large-trace").await;
+        let (sender, shutdown, stats, worker) = EventIngestionWorker::spawn(
+            pool.clone(),
+            IngestionConfig {
+                trace_bodies: bodies,
+                ..Default::default()
+            },
+        );
+        let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+        buffer
+            .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+            .unwrap();
+        let mut latency = Vec::new();
+        let start = std::time::Instant::now();
+        for i in 0..samples {
+            let mut record = tool_call();
+            record.tool_call_id = Some(format!("large-{i}"));
+            record.provider_tool_call_id = Some(format!("probe-{i}"));
+            record.round = Some(i as u32);
+            record.result_full = Some("a".repeat(TRACE_BODY_MAX_BYTES + 1));
+            let mut round = LlmRoundRecord::new(InferencePurpose::PrimaryAgent);
+            round.run_id = Some(owner.run_id.clone());
+            round.tool_calls_returned = 1;
+            round.tool_calls = Some(vec![record]);
+            let clock = std::time::Instant::now();
+            buffer.record_llm_round(round);
+            latency.push(clock.elapsed().as_micros());
+        }
+        sender.shutdown();
+        shutdown.signal();
+        worker.await.unwrap();
+        let wall = start.elapsed().as_micros();
+        latency.sort_unstable();
+        let q = [50, 95, 99].map(|p| latency[(samples * p).div_ceil(100) - 1]);
+        let (rows,bytes):(i64,i64)=sqlx::query_as("SELECT COUNT(*),CAST(COALESCE(SUM(LENGTH(result)),0) AS SIGNED) FROM agent_tool_call_details WHERE user_id=? AND session_id=?")
+            .bind(&owner.user_id).bind(&owner.session_id).fetch_one(pool).await.unwrap();
+        let peak = stats.lock().unwrap().resident_bytes_peak;
+        println!(
+            "TRACE_LARGE bodies={bodies} samples={samples} rows={rows} admission_us={q:?} wall_us={wall} value_bytes={bytes} peak_queue_bytes={peak}"
+        );
+        assert_eq!(rows, samples as i64);
+        assert_eq!(
+            bytes,
+            if bodies {
+                rows * TRACE_BODY_MAX_BYTES as i64
+            } else {
+                0
+            }
+        );
+        delete_session(&shared, &owner).await;
+    }
 }

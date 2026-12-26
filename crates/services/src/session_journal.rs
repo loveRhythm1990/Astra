@@ -13,6 +13,9 @@
 //! background tasks running on different Tokio worker threads.
 
 pub mod append;
+mod trace_coverage;
+mod trace_input;
+pub use trace_input::{ModelInputError, reconstruct_model_input};
 pub mod projection;
 
 use serde::{Deserialize, Serialize};
@@ -3090,6 +3093,8 @@ const TURN_EVENT_DROPPED_META_KEY: &str = "dropped_events_before";
 const TURN_EVENTS_OMITTED_META_KEY: &str = "turn_events_omitted";
 
 pub struct TurnEventBuffer {
+    trace_coverage: std::sync::Mutex<trace_coverage::Coverage>,
+    input_prefix: trace_input::Prefix,
     trace_ingestion: Option<(String, String, u64, crate::event_ingestion::IngestionSender)>,
     /// Trace spans are uploaded only for explain runs; tool terminals always.
     trace_span_ingestion: bool,
@@ -3151,6 +3156,8 @@ impl TurnEventBuffer {
     pub fn begin_turn_with_round(session_id: Option<&str>, turn: u32, round: u32) -> Self {
         Self {
             trace_ingestion: None,
+            trace_coverage: Default::default(),
+            input_prefix: Default::default(),
             trace_span_ingestion: false,
             pending_model_invocations: Vec::new(),
             last_model_invocation_event_id: None,
@@ -3178,6 +3185,8 @@ impl TurnEventBuffer {
     pub fn begin_producer_turn(session_id: Option<&str>, producer_turn: u32) -> Self {
         Self {
             trace_ingestion: None,
+            trace_coverage: Default::default(),
+            input_prefix: Default::default(),
             trace_span_ingestion: false,
             pending_model_invocations: Vec::new(),
             last_model_invocation_event_id: None,
@@ -3542,12 +3551,15 @@ impl TurnEventBuffer {
         if self.scope_rejected {
             return;
         }
-        sender.enqueue(crate::event_ingestion::IngestionEvent::model_invocation(
-            record,
-            user,
-            session,
-            sender.trace_bodies(),
-        ));
+        self.enqueue_call(
+            sender,
+            crate::event_ingestion::IngestionEvent::model_invocation(
+                record,
+                user,
+                session,
+                sender.trace_bodies(),
+            ),
+        );
     }
 
     /// Persist the round's tool terminals as soon as the round is recorded,
@@ -3568,15 +3580,18 @@ impl TurnEventBuffer {
         ) {
             Ok(terminals) => {
                 for terminal in terminals {
-                    sender.enqueue(terminal);
+                    self.enqueue_call(sender, terminal);
                 }
             }
-            Err(error) => tracing::warn!(
-                target: "astra_services::session_journal",
-                session_id = %session,
-                error = %error,
-                "tool call terminals rejected before ingestion"
-            ),
+            Err(error) => {
+                astra_core::sync_poison::recover_mutex_lock(&self.trace_coverage).invalid = true;
+                tracing::warn!(
+                    target: "astra_services::session_journal",
+                    session_id = %session,
+                    error = %error,
+                    "tool call terminals rejected before ingestion"
+                )
+            }
         }
     }
 

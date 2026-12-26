@@ -16082,6 +16082,13 @@ impl AgenticRunLifecycleService {
                         )
                         .await;
                     }
+                    // The terminal and stream are already settled. Capture loss must
+                    // never change the Run outcome or stall the provider hot path.
+                    if let (Some(pool), Some(buffer)) = (persist_ctx.shared_pool.as_ref(), state.turn_event_buffer.as_mut())
+                        && let Err(error) = buffer.persist_trace_coverage(pool.get(), &bg_user_id, &bg_session_id, &bg_run_id, execution_owner_generation).await
+                    {
+                        tracing::warn!(target:"astra_runtime::run_lifecycle",run_id=%bg_run_id,%error,"trace coverage unavailable");
+                    }
                 })
                 .await;
                 if let Some(guard) = bg_root_runtime_context_guard.as_mut() {

@@ -1407,10 +1407,16 @@ fn model_invocation_record(
         Err(error) => (ModelCallStatus::Failed, Some(error)),
     };
     let output = result.as_ref().ok();
+    let capture_bodies = state
+        .turn_event_buffer
+        .as_ref()
+        .is_some_and(|b| b.trace_bodies_enabled());
     let attempts = attempts
         .iter()
         .map(|attempt| ModelAttemptDetail {
             attempt_index: attempt.request.attempt,
+            http_status: attempt.http_status,
+            upstream_request_id: attempt.upstream_request_id.clone(),
             request_id: attempt.request.request_id.clone(),
             protocol: attempt.request.protocol.as_str().into(),
             request_hash: attempt.request.request_hash.clone(),
@@ -1427,6 +1433,7 @@ fn model_invocation_record(
             error_message: attempt
                 .terminal
                 .as_ref()
+                .filter(|_| capture_bodies)
                 .and_then(|terminal| terminal.error_message.clone()),
             usage: ModelUsage::from_canonical(attempt.qualified_usage),
             provider_response_id: attempt
@@ -1458,7 +1465,9 @@ fn model_invocation_record(
             })
             .map(str::to_owned),
         error_kind: error.map(|error| error.kind.as_str().into()),
-        error_message: error.map(|error| error.message.clone()),
+        error_message: error
+            .filter(|_| capture_bodies)
+            .map(|error| error.message.clone()),
         usage: ModelUsage::from_canonical(usage),
         provider_response_id: output
             .and_then(|output| output.response_id.clone())
@@ -1489,7 +1498,10 @@ fn model_invocation_record(
                     .collect()
             })
             .unwrap_or_default(),
-        output_text: output.map(|output| output.full_text.clone()),
+        input: None,
+        output: output.map(|output| {
+            astra_services::event_ingestion::TraceBody::captured(&output.full_text, capture_bodies)
+        }),
         attempts,
         created_at: chrono::Utc::now().to_rfc3339(),
     }
@@ -5765,6 +5777,10 @@ impl crate::turn::llm::client::ProviderAttemptObserver
         {
             span.usage_presence.merge(presence);
         }
+    }
+
+    fn note_http_response(&self, index: u32, status: u16, request_id: Option<&str>) {
+        self.inner.note_http_response(index, status, request_id);
     }
 
     fn note_dispatch_started(&self, attempt_index: u32) {
@@ -22402,23 +22418,36 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // A Step terminal describes this invocation only. The outer error
             // projection may also include earlier logical continuations.
             let r = r.map_err(|error| attach_qualified_error_usage(error, qualified_invocation_usage));
-            let invocation = model_invocation_record(
-                state,
-                &llm_cfg.model_name,
-                &llm_cfg.provider,
-                ModelInvocationCoordinates {
-                    operation_id: &operation_id,
-                    round: invocation_round,
-                    logical_attempt: attempt_in_round,
-                },
-                &r,
-                &provider_attempts,
-                qualified_invocation_usage,
-                attempt_first_stream_update_ms,
-                llm_round_latency_ms,
-            );
-            if let Some(buffer) = state.turn_event_buffer.as_mut() {
-                buffer.record_model_invocation(invocation);
+            if state.turn_event_buffer.is_some() {
+                let mut invocation = model_invocation_record(
+                    state,
+                    &llm_cfg.model_name,
+                    &llm_cfg.provider,
+                    ModelInvocationCoordinates {
+                        operation_id: &operation_id,
+                        round: invocation_round,
+                        logical_attempt: attempt_in_round,
+                    },
+                    &r,
+                    &provider_attempts,
+                    qualified_invocation_usage,
+                    attempt_first_stream_update_ms,
+                    llm_round_latency_ms,
+                );
+                if let Some(buffer) = state.turn_event_buffer.as_mut() {
+                    if self.full_llm_capture && buffer.trace_bodies_enabled()
+                        && let Some(run) = invocation.run_id.as_deref()
+                    {
+                        let id = astra_services::event_ingestion::IngestionEvent::model_invocation_event_id(
+                            &invocation, &self.session_id,
+                        );
+                        let request = build_server_capture_request_json(
+                            attempt_llm_messages, &final_tools, Some(effective_max_output),
+                        );
+                        invocation.input = Some(buffer.capture_model_input(run, &id, request));
+                    }
+                    buffer.record_model_invocation(invocation);
+                }
             }
             match &r {
                 Ok(_) => state.step_recorder.end_llm_round(
@@ -58235,6 +58264,14 @@ mod tests {
             astra_services::event_ingestion::ModelCallStatus::Succeeded
         );
         assert_eq!(detail.logical_attempt, 0);
+        assert_eq!(
+            detail
+                .attempts
+                .iter()
+                .map(|a| a.http_status)
+                .collect::<Vec<_>>(),
+            vec![Some(500), Some(200)]
+        );
         assert_eq!(detail.finish_reason.as_deref(), Some("stop"));
         assert_eq!(
             detail.provider_response_id.as_deref(),

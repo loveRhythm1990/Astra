@@ -365,6 +365,16 @@ TABLE_METADATA: dict[str, TableMetadata] = {
         migration_owner="astra_services::storage",
         product_owner="MOI trace analysis, provider retry diagnosis",
     ),
+    "agent_run_trace_coverage": TableMetadata(
+        semantic_owner="astra_services::session_journal::TurnEventBuffer",
+        state_class="durable trace delivery receipt",
+        primary_query="delivery status and expected call counts by user_id and run_id",
+        retention_policy="pruned by session hard delete with the Run",
+        rebuildability="not rebuildable from surviving events because rejected deliveries are missing",
+        merge_guidance="keep separate to avoid a quiesced rewrite of agent_runs",
+        migration_owner="astra_services::storage",
+        product_owner="MOI trace analysis and evaluation",
+    ),
     "agent_run_events": TableMetadata(
         semantic_owner="astra_services::runs::DatabaseRunStateStore",
         state_class="durable run replay fact",

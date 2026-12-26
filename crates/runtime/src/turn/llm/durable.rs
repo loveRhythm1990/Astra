@@ -3944,6 +3944,8 @@ impl ProviderAttemptState {
                     _ => false,
                 };
                 ProviderAttemptObservation {
+                    http_status: None,
+                    upstream_request_id: None,
                     started_at: None,
                     ended_at: None,
                     request: request.clone(),

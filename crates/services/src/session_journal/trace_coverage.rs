@@ -1,0 +1,141 @@
+//! Count call deliveries on the producing execution, before admission. The
+//! worker already reports final outcomes after commit, including retry and
+//! shutdown uncertainty. Never infer delivery from the Run outcome.
+use super::TurnEventBuffer;
+use crate::event_ingestion::measurement::{
+    IngestionDeliveryKey, IngestionDeliveryTerminal, IngestionMeasurementReceiver,
+    IngestionMeasurementSink,
+};
+use crate::event_ingestion::{IngestionEvent, IngestionSender};
+use astra_core::sync_poison::recover_mutex_lock;
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct Coverage {
+    reports: Option<(IngestionMeasurementSink, IngestionMeasurementReceiver)>,
+    run: Option<String>,
+    models: i64,
+    tools: i64,
+    rejected: i64,
+    unresolved: i64,
+    pub(super) invalid: bool,
+}
+
+impl Coverage {
+    fn account(&mut self, outcome: IngestionDeliveryTerminal) {
+        match outcome {
+            IngestionDeliveryTerminal::CommittedInserted => {}
+            // A replay confirms delivery but cannot prove a second distinct call.
+            IngestionDeliveryTerminal::CommittedReplayed => self.invalid = true,
+            IngestionDeliveryTerminal::Rejected(_) => self.rejected += 1,
+            IngestionDeliveryTerminal::Unknown(_) => self.unresolved += 1,
+        }
+    }
+
+    async fn settle(&mut self) {
+        let Some((sink, mut reports)) = self.reports.take() else {
+            return;
+        };
+        drop(sink);
+        // Outstanding permits keep the channel open. A stuck writer must
+        // not indefinitely retain the post-terminal cleanup task.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match tokio::time::timeout_at(deadline, reports.recv()).await {
+                Ok(Some(report)) => self.account(report.terminal),
+                Ok(None) => break,
+                Err(_) => {
+                    self.invalid = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl TurnEventBuffer {
+    pub(super) fn enqueue_call(&self, sender: &IngestionSender, event: IngestionEvent) {
+        let mut c = recover_mutex_lock(&self.trace_coverage);
+        match (c.run.as_deref(), event.run_id.as_deref()) {
+            (None, Some(run)) => c.run = Some(run.to_owned()),
+            (Some(bound), Some(run)) if bound == run => {}
+            _ => c.invalid = true,
+        }
+        if event.model_call_detail.is_some() {
+            c.models += 1;
+        } else {
+            c.tools += 1;
+        }
+        let key = IngestionDeliveryKey((c.models + c.tools) as u64);
+        // Limit outstanding receipts, not the number of calls in a long Run.
+        let (sink, mut reports) = c
+            .reports
+            .take()
+            .unwrap_or_else(|| IngestionMeasurementSink::bounded(256));
+        while let Ok(report) = reports.try_recv() {
+            c.account(report.terminal);
+        }
+        let token = sink.try_start(key);
+        c.reports = Some((sink, reports));
+        if token.is_err() {
+            c.unresolved += 1;
+        }
+        drop(c);
+        match token {
+            Ok((token, _)) => sender.enqueue_observed(event, token),
+            Err(_) => sender.enqueue(event),
+        }
+    }
+
+    /// Called only by the owner after durable Run settlement. A missing
+    /// receipt (including a process crash) is never proof of completeness.
+    pub async fn persist_trace_coverage(
+        &mut self,
+        pool: &sqlx::MySqlPool,
+        user: &str,
+        session: &str,
+        run: &str,
+        generation: u64,
+    ) -> Result<(), sqlx::Error> {
+        let Some((owner, bound_session, bound_generation, _)) = &self.trace_ingestion else {
+            return Ok(());
+        };
+        if self.scope_rejected
+            || owner != user
+            || bound_session != session
+            || *bound_generation != generation
+        {
+            return Ok(());
+        }
+        let mut c = std::mem::take(&mut *recover_mutex_lock(&self.trace_coverage));
+        if c.run.as_deref() != Some(run) {
+            return Ok(());
+        }
+        c.settle().await;
+        let status = if c.rejected != 0 {
+            "incomplete"
+        } else if c.invalid || c.unresolved != 0 || generation > 1 {
+            "unknown"
+        } else {
+            "complete"
+        };
+        let mut tx = pool.begin().await?;
+        let live: Option<String> = sqlx::query_scalar(
+            "SELECT session_id FROM agent_sessions WHERE user_id=? AND session_id=?
+             AND delete_requested_at IS NULL FOR UPDATE",
+        )
+        .bind(user)
+        .bind(session)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_some() {
+            sqlx::query("INSERT INTO agent_run_trace_coverage
+                (user_id,run_id,session_id,expected_models,expected_tools,rejected,unresolved,delivery_status)
+                SELECT user_id,run_id,session_id,?,?,?,?,? FROM agent_runs
+                WHERE user_id=? AND session_id=? AND run_id=? AND run_generation=? AND terminal_at IS NOT NULL")
+                .bind(c.models).bind(c.tools).bind(c.rejected).bind(c.unresolved).bind(status)
+                .bind(user).bind(session).bind(run).bind(generation as i64).execute(&mut *tx).await?;
+        }
+        tx.commit().await
+    }
+}

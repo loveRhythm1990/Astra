@@ -111,7 +111,7 @@ const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
 const SCHEMA_RECOVERY_GUIDANCE: &str = "keep the database: inspect its schema and the \
     astra_schema_migrations ledger, then follow \"Upgrade the database in place\" in \
     docs/guides/releasing.md";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-25-v143";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-26-v144";
 
 const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_call_details (
             user_id VARCHAR(128) NOT NULL,
@@ -166,7 +166,10 @@ const AGENT_MODEL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_mod
             first_attempt_error_kind VARCHAR(64) NULL,
             last_attempt_error_kind VARCHAR(64) NULL,
             tool_call_count INT NOT NULL,
-            tool_calls TEXT NULL,
+            tool_calls LONGTEXT NULL,
+            input_delta LONGTEXT NULL,
+            input_status VARCHAR(16) NOT NULL,
+            input_bytes BIGINT NULL,
             output_text LONGTEXT NULL,
             output_status VARCHAR(16) NOT NULL,
             output_bytes BIGINT NULL,
@@ -175,6 +178,19 @@ const AGENT_MODEL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_mod
             PRIMARY KEY (user_id, event_id),
             INDEX idx_agent_model_call_details_owner_session (user_id, session_id),
             INDEX idx_agent_model_call_details_body_retention (body_captured_at)
+        )";
+
+const AGENT_RUN_TRACE_COVERAGE_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_run_trace_coverage (
+            user_id VARCHAR(128) NOT NULL,
+            run_id VARCHAR(64) NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            expected_models BIGINT NOT NULL,
+            expected_tools BIGINT NOT NULL,
+            rejected BIGINT NOT NULL,
+            unresolved BIGINT NOT NULL,
+            delivery_status VARCHAR(16) NOT NULL,
+            PRIMARY KEY (user_id, run_id),
+            INDEX idx_agent_run_trace_coverage_session (user_id, session_id)
         )";
 
 const AGENT_MODEL_ATTEMPTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_model_attempts (
@@ -187,6 +203,8 @@ const AGENT_MODEL_ATTEMPTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_model_a
             request_hash VARCHAR(80) NOT NULL,
             wire_bytes BIGINT NOT NULL,
             dispatch_started BOOL NOT NULL,
+            http_status INT NULL,
+            upstream_request_id VARCHAR(512) NULL,
             status VARCHAR(32) NULL,
             error_kind VARCHAR(64) NULL,
             error_message TEXT NULL,
@@ -2325,7 +2343,7 @@ pub async fn insert_agent_model_call_details_batch<T>(
 where
     T: TransactionConnection,
 {
-    const DETAIL_BINDS: usize = 30;
+    const DETAIL_BINDS: usize = 33;
     for chunk in rows.chunks(65_535 / DETAIL_BINDS) {
         let mut builder = QueryBuilder::<MySql>::new(
             "INSERT IGNORE INTO agent_model_call_details \
@@ -2334,7 +2352,7 @@ where
               error_message, usage_status, input_tokens, cache_read_tokens, \
               cache_creation_tokens, output_tokens, provider_response_id, ttft_ms, \
               duration_ms, attempt_count, failed_attempt_count, first_attempt_error_kind, \
-              last_attempt_error_kind, tool_call_count, tool_calls, output_text, \
+              last_attempt_error_kind, tool_call_count, tool_calls, input_delta, input_status, input_bytes, output_text, \
               output_status, output_bytes, body_captured_at, created_at) ",
         );
         let mut nullable = Vec::new();
@@ -2357,6 +2375,8 @@ where
                 detail.first_attempt_error_kind().is_some(),
                 detail.last_attempt_error_kind().is_some(),
                 tool_calls.is_some(),
+                detail.input.text.is_some(),
+                detail.input.bytes.is_some(),
                 detail.output.text.is_some(),
                 detail.output.bytes.is_some(),
             ]);
@@ -2390,6 +2410,9 @@ where
                 .push_bind(detail.last_attempt_error_kind().map(str::to_owned))
                 .push_bind(i32::try_from(detail.tool_calls.len()).unwrap_or(i32::MAX))
                 .push_bind(tool_calls)
+                .push_bind(&detail.input.text)
+                .push_bind(detail.input.status.as_str())
+                .push_bind(detail.input.bytes.map(|bytes| bytes as i64))
                 .push_bind(&detail.output.text)
                 .push_bind(detail.output.status.as_str())
                 .push_bind(detail.output.bytes.map(|bytes| bytes as i64))
@@ -2415,12 +2438,12 @@ where
                 .map(move |attempt| (insert, attempt))
         })
         .collect::<Vec<_>>();
-    const ATTEMPT_BINDS: usize = 20;
+    const ATTEMPT_BINDS: usize = 22;
     for chunk in attempts.chunks(65_535 / ATTEMPT_BINDS) {
         let mut builder = QueryBuilder::<MySql>::new(
             "INSERT IGNORE INTO agent_model_attempts \
              (user_id, invocation_event_id, attempt_index, session_id, request_id, protocol, \
-              request_hash, wire_bytes, dispatch_started, status, error_kind, error_message, \
+              request_hash, wire_bytes, dispatch_started, http_status, upstream_request_id, status, error_kind, error_message, \
               usage_status, input_tokens, cache_read_tokens, cache_creation_tokens, \
               output_tokens, provider_response_id, started_at, ended_at, body_captured_at, \
               created_at) ",
@@ -2429,6 +2452,8 @@ where
         builder.push_values(chunk, |mut row, (insert, attempt)| {
             let usage = usage_columns(&attempt.usage);
             nullable.extend([
+                attempt.http_status.is_some(),
+                attempt.upstream_request_id.is_some(),
                 attempt.status.is_some(),
                 attempt.error_kind.is_some(),
                 attempt.error_message.is_some(),
@@ -2448,6 +2473,8 @@ where
                 .push_bind(&attempt.request_hash)
                 .push_bind(i64::try_from(attempt.wire_bytes).unwrap_or(i64::MAX))
                 .push_bind(attempt.dispatch_started)
+                .push_bind(attempt.http_status.map(i32::from))
+                .push_bind(&attempt.upstream_request_id)
                 .push_bind(&attempt.status)
                 .push_bind(&attempt.error_kind)
                 .push_bind(&attempt.error_message)
@@ -2589,6 +2616,7 @@ pub async fn expire_agent_model_call_bodies(
 ) -> Result<u64, sqlx::Error> {
     let invocations = query(
         "UPDATE agent_model_call_details SET \
+             input_delta = NULL, input_status = CASE WHEN input_status IN ('available','redacted','truncated') THEN 'expired' ELSE input_status END, \
              output_text = NULL, \
              error_message = NULL, \
              output_status = CASE WHEN output_status IN ('available', 'truncated') \
@@ -4792,6 +4820,11 @@ fn core_schema_declarations() -> Result<CoreSchemaAuthority, sqlx::Error> {
         AGENT_MODEL_CALL_DETAILS_DDL,
     )?;
     schema.declare("storage", "agent_model_attempts", AGENT_MODEL_ATTEMPTS_DDL)?;
+    schema.declare(
+        "storage",
+        "agent_run_trace_coverage",
+        AGENT_RUN_TRACE_COVERAGE_DDL,
+    )?;
 
     schema.declare(
         "storage",

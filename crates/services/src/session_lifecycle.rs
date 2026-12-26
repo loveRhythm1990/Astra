@@ -69,6 +69,10 @@ const SESSION_DELETE_AGENT_MODEL_CALL_DETAILS_SQL: &str = "DELETE FROM agent_mod
          ORDER BY event_id ASC
          LIMIT ?";
 
+const SESSION_DELETE_AGENT_RUN_TRACE_COVERAGE_SQL: &str = "DELETE FROM agent_run_trace_coverage
+         WHERE session_id = ? AND user_id = ?
+         ORDER BY run_id ASC
+         LIMIT ?";
 const SESSION_DELETE_AGENT_MODEL_ATTEMPTS_SQL: &str = "DELETE FROM agent_model_attempts
          WHERE session_id = ? AND user_id = ?
          ORDER BY invocation_event_id ASC, attempt_index ASC
@@ -336,6 +340,7 @@ const SESSION_DELETE_CORE_RESIDUAL_TABLES: &[(&str, &str)] = &[
     ("agent_tool_call_details", "user_id"),
     ("agent_model_call_details", "user_id"),
     ("agent_model_attempts", "user_id"),
+    ("agent_run_trace_coverage", "user_id"),
     ("agent_run_openings", "user_id"),
     ("agent_runs", "user_id"),
     ("inference_invocation_settlement_debts", "user_id"),
@@ -783,6 +788,10 @@ pub(crate) async fn hard_delete_session_rows(
             "agent_model_attempts",
             SESSION_DELETE_AGENT_MODEL_ATTEMPTS_SQL,
         ),
+        (
+            "agent_run_trace_coverage",
+            SESSION_DELETE_AGENT_RUN_TRACE_COVERAGE_SQL,
+        ),
     ] {
         let rows_deleted =
             delete_session_rows_session_user_batched(tx, label, statement, session_id, user_id)
@@ -912,6 +921,10 @@ pub(crate) async fn hard_delete_session_rows(
         (
             "agent_model_attempts",
             SESSION_DELETE_AGENT_MODEL_ATTEMPTS_SQL,
+        ),
+        (
+            "agent_run_trace_coverage",
+            SESSION_DELETE_AGENT_RUN_TRACE_COVERAGE_SQL,
         ),
     ] {
         let rows_deleted =
