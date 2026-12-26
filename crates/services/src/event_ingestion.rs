@@ -2305,12 +2305,25 @@ type IngestionAttemptFuture =
 ///
 /// `2025-01-15T10:30:00.123456+00:00` → `2025-01-15 10:30:00.123456`
 ///
-/// Falls back to the original string if parsing fails (MySQL will use
-/// its own default or reject it, which is better than silent data loss).
-fn iso8601_to_mysql_datetime(ts: &str) -> String {
+/// Preserve non-RFC3339 input for separate validation of native DATETIME
+/// strings. A borrowed value has not yet been validated.
+fn iso8601_to_mysql_datetime(ts: &str) -> std::borrow::Cow<'_, str> {
     chrono::DateTime::parse_from_rfc3339(ts)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
-        .unwrap_or_else(|_| ts.to_string())
+        .map(|dt| std::borrow::Cow::Owned(dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()))
+        .unwrap_or(std::borrow::Cow::Borrowed(ts))
+}
+
+fn ingestion_created_at(ts: &str) -> Result<String, String> {
+    // INSERT IGNORE can silently coerce a malformed timestamp to a zero
+    // date. Reject it through the same per-session error path as a failed
+    // insert, without re-parsing normal journal timestamps.
+    let timestamp = iso8601_to_mysql_datetime(ts);
+    if matches!(&timestamp, std::borrow::Cow::Borrowed(value)
+        if chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").is_err())
+    {
+        return Err("invalid event creation timestamp".into());
+    }
+    Ok(timestamp.into_owned())
 }
 
 fn ingestion_event_has_parent_edges(event: &IngestionEvent) -> bool {
@@ -2447,7 +2460,7 @@ impl<'a> IngestionEventInsertValues<'a> {
             token_input: token_fields.token_input,
             token_output: token_fields.token_output,
             token_total: token_fields.token_total,
-            created_at: iso8601_to_mysql_datetime(&event.created_at),
+            created_at: ingestion_created_at(&event.created_at)?,
         })
     }
 
@@ -4584,6 +4597,23 @@ mod tests {
         ];
         for (input, expect) in cases {
             assert_eq!(iso8601_to_mysql_datetime(input), expect);
+        }
+    }
+
+    #[test]
+    fn ingestion_accepts_native_and_journal_times_but_rejects_invalid_dates() {
+        let native = "2026-12-26 11:31:09.123456";
+        assert_eq!(ingestion_created_at(native).unwrap(), native);
+        assert_eq!(
+            ingestion_created_at("2026-12-26T11:31:09.123456Z").unwrap(),
+            native
+        );
+        for invalid in [
+            "not-a-datetime",
+            "0000-00-00 00:00:00",
+            "2026-02-30 10:00:00",
+        ] {
+            assert!(ingestion_created_at(invalid).is_err());
         }
     }
 
