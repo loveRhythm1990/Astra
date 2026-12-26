@@ -22212,7 +22212,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             let mut attempt_first_stream_update_ms: Option<u64> = None;
             state.pending_provider_continuation=None;
             state.pending_anthropic_replay_blocks = None;
-            let r = {
+            let (r, streamed_output_bytes) = {
                 let mut attempt_text = String::new();
                 let mut attempt_reasoning = String::new();
                 let mut pending_live_reasoning = String::new();
@@ -22379,7 +22379,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     }));
                     streamed_reasoning.push_str(&pending);
                 }
-                provider_result
+                (provider_result, attempt_text.len() as u64)
             };
             let llm_round_latency_ms = llm_round_start.elapsed().as_millis() as u64;
             if r.is_ok() || provider_observer.dispatched() {
@@ -22434,6 +22434,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     attempt_first_stream_update_ms,
                     llm_round_latency_ms,
                 );
+                if r.is_err() && streamed_output_bytes != 0 {
+                    // The stream ended after visible output but never committed an answer.
+                    // Do not retain provisional text or inspect private reasoning.
+                    invocation.output = Some(astra_services::event_ingestion::TraceBody {
+                        status: astra_services::event_ingestion::TraceBodyStatus::Incomplete,
+                        bytes: Some(streamed_output_bytes),
+                        text: None,
+                    });
+                }
                 if let Some(buffer) = state.turn_event_buffer.as_mut() {
                     if self.full_llm_capture && buffer.trace_bodies_enabled()
                         && let Some(run) = invocation.run_id.as_deref()
@@ -58190,75 +58199,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn execute_turn_traces_one_model_invocation_with_each_provider_attempt() {
-        let inference_ledger =
-            crate::server::provider_test_support::ProviderObservationsFixture::default();
-        let _backoff = crate::turn::llm::client::set_test_retry_backoff_ms(0);
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
-        let session_id = "00000000-0000-0000-0000-000000000164";
-        let provider = ProviderGateway::start(vec![ProviderScript::new(
-            "one server error, then an answer",
-            |request| request.path == "/v1/chat/completions",
-            vec![
-                ProviderResponse::Json {
-                    status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    body: json!({"error": {"message": "upstream exploded"}}),
-                },
-                ProviderResponse::OpenAi(json!({
-                    "id": "resp-after-retry", "model": "fixture-model",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"},
-                        "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 40, "completion_tokens": 2, "total_tokens": 42}
-                })),
-            ],
-        )])
-        .await;
-        let gateway_url = format!("{}/v1/chat/completions", provider.base_url);
-        let mut host = test_host_builder("user-trace", session_id.to_string())
-            .with_edge_tools(sample_edge_tools())
-            .with_execution_binding_snapshot(edge_runtime_snapshot())
-            .with_provider_observations(inference_ledger.clone())
-            .with_admitted_model_execution(Some(test_gateway_execution(gateway_url, Some(2000))))
-            .build();
-        let mut state = create_durable_execution_test_state(session_id);
-        state.session_turn = 1;
-        let (sender, mut receiver) =
-            astra_services::event_ingestion::IngestionSender::for_tests(16);
-        let mut buffer =
-            astra_services::session_journal::TurnEventBuffer::begin_turn(Some(session_id), 1);
-        buffer
-            .bind_trace_ingestion("user-trace", session_id, 1, sender, false)
-            .expect("bind trace sink");
-        state.turn_event_buffer = Some(buffer);
-        state
-            .messages
-            .push(json!({"role": "user", "content": "answer after one retry"}));
-        state.message = "answer after one retry".to_string();
-        state.user_intent = state.message.clone();
-        host.on_turn_started(&state);
-
-        let result = host.execute_turn(&mut state).await.expect("turn succeeds");
-        assert_eq!(result.accum.full_text, "done");
-
-        let mut invocations = Vec::new();
-        while let Ok(event) = receiver.try_recv() {
-            if event.event_type == "model_invocation" {
-                invocations.push(event);
-            }
-        }
-        assert_eq!(invocations.len(), 1, "one logical request: {invocations:?}");
-        let invocation = &invocations[0];
-        assert_eq!(invocation.user_id, "user-trace");
-        assert_eq!(invocation.session_id, session_id);
-        assert_eq!(invocation.llm_model_used.as_deref(), Some("gpt-5-mini"));
-        assert!(
-            invocation.token_usage.is_none(),
-            "usage lives only in the detail"
-        );
-        let detail = invocation
-            .model_call_detail
-            .as_ref()
-            .expect("invocation detail");
+        let detail = trace_retry_response(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
         assert_eq!(
             detail.status,
             astra_services::event_ingestion::ModelCallStatus::Succeeded
@@ -58313,9 +58254,171 @@ mod tests {
                 && attempt.error_message.is_none()
         }));
         assert_eq!(detail.attempts[1].usage.output_tokens, Some(2));
+    }
 
+    async fn trace_retry_response(
+        status: axum::http::StatusCode,
+    ) -> astra_services::event_ingestion::ModelCallDetail {
+        trace_scripted_invocation(
+            "00000000-0000-0000-0000-000000000164",
+            vec![
+                ProviderResponse::Json {
+                    status,
+                    body: json!({"error": {"message": "upstream exploded"}}),
+                },
+                ProviderResponse::OpenAi(json!({
+                    "id": "resp-after-retry", "model": "fixture-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"},
+                        "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 2, "total_tokens": 42}
+                })),
+            ],
+            None,
+        )
+        .await
+    }
+
+    async fn trace_scripted_invocation(
+        session_id: &str,
+        responses: Vec<ProviderResponse>,
+        failure: Option<astra_core::ErrorKind>,
+    ) -> astra_services::event_ingestion::ModelCallDetail {
+        let inference_ledger =
+            crate::server::provider_test_support::ProviderObservationsFixture::default();
+        let _backoff = crate::turn::llm::client::set_test_retry_backoff_ms(0);
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
+        let provider = ProviderGateway::start(vec![ProviderScript::new(
+            "model trace",
+            |request| request.path == "/v1/chat/completions",
+            responses,
+        )])
+        .await;
+        let gateway_url = format!("{}/v1/chat/completions", provider.base_url);
+        let mut host = test_host_builder("user-trace", session_id.to_string())
+            .with_edge_tools(sample_edge_tools())
+            .with_execution_binding_snapshot(edge_runtime_snapshot())
+            .with_provider_observations(inference_ledger.clone())
+            .with_admitted_model_execution(Some(test_gateway_execution(gateway_url, Some(2000))))
+            .build();
+        let mut state = create_durable_execution_test_state(session_id);
+        state.session_turn = 1;
+        let (sender, mut receiver) =
+            astra_services::event_ingestion::IngestionSender::for_tests(16);
+        let mut buffer =
+            astra_services::session_journal::TurnEventBuffer::begin_turn(Some(session_id), 1);
+        buffer
+            .bind_trace_ingestion("user-trace", session_id, 1, sender, false)
+            .expect("bind trace sink");
+        state.turn_event_buffer = Some(buffer);
+        state
+            .messages
+            .push(json!({"role": "user", "content": "trace the upstream result"}));
+        state.message = "trace the upstream result".to_string();
+        state.user_intent = state.message.clone();
+        host.on_turn_started(&state);
+
+        match (host.execute_turn(&mut state).await, failure) {
+            (Ok(result), None) => assert_eq!(result.accum.full_text, "done"),
+            (Err(error), Some(kind)) => assert_eq!(error.kind, kind),
+            (Ok(_), Some(_)) => panic!("provider failure must not complete the turn"),
+            (Err(error), None) => panic!("unexpected error kind {:?}", error.kind),
+        }
+
+        let mut invocations = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if event.event_type == "model_invocation" {
+                invocations.push(event);
+            }
+        }
+        let [invocation] = invocations.as_slice() else {
+            panic!("one logical invocation must own every attempt")
+        };
+        assert_eq!(invocation.user_id, "user-trace");
+        assert_eq!(invocation.session_id, session_id);
+        assert_eq!(invocation.llm_model_used.as_deref(), Some("gpt-5-mini"));
+        assert!(
+            invocation.token_usage.is_none(),
+            "usage lives only in the detail"
+        );
         inference_ledger.assert_quiescent();
         provider.assert_complete();
+        invocation
+            .model_call_detail
+            .as_ref()
+            .expect("invocation detail")
+            .clone()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+    async fn execute_turn_traces_rate_limit_before_success() {
+        let detail = trace_retry_response(axum::http::StatusCode::TOO_MANY_REQUESTS).await;
+        let [limited, retry] = detail.attempts.as_slice() else {
+            panic!("missing rate limit or its retry")
+        };
+        assert_eq!(limited.http_status, Some(429));
+        assert_eq!(limited.error_kind.as_deref(), Some("rate_limit"));
+        assert_eq!(limited.status.as_deref(), Some("failed"));
+        assert_eq!(retry.http_status, Some(200));
+        assert_eq!(retry.status.as_deref(), Some("succeeded"));
+        assert_eq!(retry.usage.output_tokens, Some(2));
+        assert_eq!(detail.usage.output_tokens, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+    async fn execute_turn_traces_all_failures_and_withholds_interrupted_output() {
+        use astra_services::event_ingestion::{ModelCallStatus, TraceBodyStatus};
+        let repeated = trace_scripted_invocation(
+            "00000000-0000-0000-0000-000000000165",
+            (0..=crate::turn::llm::client::LLM_MAX_RETRIES)
+                .map(|_| ProviderResponse::Json {
+                    status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    body: json!({"error":{"message":"temporary failure"}}),
+                })
+                .collect(),
+            Some(astra_core::ErrorKind::ServerError),
+        )
+        .await;
+        assert_eq!(repeated.status, ModelCallStatus::Failed);
+        let failures = repeated
+            .attempts
+            .iter()
+            .map(|a| {
+                (
+                    a.attempt_index,
+                    a.http_status,
+                    a.error_kind.as_deref(),
+                    a.status.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let expected = (0..=crate::turn::llm::client::LLM_MAX_RETRIES)
+            .map(|i| (i, Some(500), Some("server_error"), Some("failed")))
+            .collect::<Vec<_>>();
+        assert_eq!(failures, expected);
+
+        let delta = json!({"choices":[{"delta":{"content":"partial"}}]});
+        let interrupted = trace_scripted_invocation(
+            "00000000-0000-0000-0000-000000000166",
+            vec![ProviderResponse::Stream {
+                content_type: "text/event-stream",
+                chunks: vec![format!("data: {delta}\n\n").into_bytes()],
+                release_before_chunk: None,
+            }],
+            Some(astra_core::ErrorKind::StreamTransport),
+        )
+        .await;
+        assert_eq!(interrupted.status, ModelCallStatus::Failed);
+        assert_eq!(interrupted.output.status, TraceBodyStatus::Incomplete);
+        assert_eq!(interrupted.output.bytes, Some(7));
+        assert!(interrupted.output.text.is_none());
+        let [lost] = interrupted.attempts.as_slice() else {
+            panic!("partial output may not be retried")
+        };
+        assert_eq!(lost.status.as_deref(), Some("delivery_unknown"));
+        assert_eq!(lost.http_status, Some(200));
     }
 
     #[tokio::test(flavor = "current_thread")]

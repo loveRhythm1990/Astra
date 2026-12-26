@@ -23,13 +23,16 @@ pub(super) struct Coverage {
 
 impl Coverage {
     fn account(&mut self, outcome: IngestionDeliveryTerminal) {
+        // Reservations and unobservable calls start unresolved. A timeout
+        // leaves all outstanding permits counted, even after we drop the receiver.
         match outcome {
             IngestionDeliveryTerminal::CommittedInserted => {}
             // A replay confirms delivery but cannot prove a second distinct call.
             IngestionDeliveryTerminal::CommittedReplayed => self.invalid = true,
             IngestionDeliveryTerminal::Rejected(_) => self.rejected += 1,
-            IngestionDeliveryTerminal::Unknown(_) => self.unresolved += 1,
+            IngestionDeliveryTerminal::Unknown(_) => return,
         }
+        self.unresolved -= 1;
     }
 
     async fn settle(&mut self) {
@@ -77,9 +80,7 @@ impl TurnEventBuffer {
         }
         let token = sink.try_start(key);
         c.reports = Some((sink, reports));
-        if token.is_err() {
-            c.unresolved += 1;
-        }
+        c.unresolved += 1;
         drop(c);
         match token {
             Ok((token, _)) => sender.enqueue_observed(event, token),

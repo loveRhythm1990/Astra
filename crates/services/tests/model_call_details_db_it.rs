@@ -740,3 +740,36 @@ async fn measure_large_tool_capture() {
         delete_session(&shared, &owner).await;
     }
 }
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn outstanding_delivery_at_settlement_is_counted_as_unresolved() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "delayed-receipt").await;
+    let (sender, receiver) = astra_services::event_ingestion::IngestionSender::for_tests(1);
+    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+    buffer
+        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender, false)
+        .unwrap();
+    buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
+    sqlx::query("UPDATE agent_runs SET terminal_at=NOW(6),run_generation=1,status='completed' WHERE user_id=? AND run_id=?")
+        .bind(&owner.user_id).bind(&owner.run_id).execute(pool).await.unwrap();
+
+    // Hold the delivery permit through the deadline. Only advance the clock
+    // while the settlement is waiting for a receipt, never during SQL I/O.
+    tokio::time::pause();
+    let receipt =
+        buffer.persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1);
+    tokio::pin!(receipt);
+    assert!(futures_util::poll!(receipt.as_mut()).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(4)).await;
+    tokio::time::resume();
+    receipt.await.unwrap();
+    drop(receiver);
+    let result: (String,i64,i64,i64) = sqlx::query_as(
+        "SELECT delivery_status, expected_models, rejected, unresolved FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?")
+        .bind(&owner.user_id).bind(&owner.run_id).fetch_one(pool).await.unwrap();
+    delete_session(&shared, &owner).await;
+    assert_eq!(result, ("unknown".into(), 1, 0, 1));
+}

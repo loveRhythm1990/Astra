@@ -374,6 +374,8 @@ pub enum TraceBodyStatus {
     Expired,
     /// The producer did not record this body.
     NotCaptured,
+    /// Provisional visible text arrived but the model stream did not succeed.
+    Incomplete,
     /// The call never produced this body.
     NotApplicable,
 }
@@ -388,6 +390,7 @@ impl TraceBodyStatus {
             Self::Disabled => "disabled",
             Self::Expired => "expired",
             Self::NotCaptured => "not_captured",
+            Self::Incomplete => "incomplete",
             Self::NotApplicable => "not_applicable",
         }
     }
@@ -829,6 +832,10 @@ impl IngestionEvent {
             record.duration_ms
         );
         let output = match record.output {
+            // Never export provisional text as an answer, even with body capture.
+            Some(body) if body.status == TraceBodyStatus::Incomplete => {
+                TraceBody::of(TraceBodyStatus::Incomplete, body.bytes)
+            }
             Some(body) if capture_bodies => body,
             Some(body) => TraceBody::of(TraceBodyStatus::Disabled, body.bytes),
             None => TraceBody::of(TraceBodyStatus::NotApplicable, None),

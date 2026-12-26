@@ -453,7 +453,7 @@ Reasoning text is never recorded.
 | `attempt_count`, `failed_attempt_count` | Physical attempts and those whose terminal was not `succeeded`. |
 | `first_attempt_error_kind`, `last_attempt_error_kind` | Error kind of the first and the last attempt that reported one. |
 | `tool_call_count`, `tool_calls` | Tool calls the model returned, as JSON `[{"provider_tool_call_id","name"}]`; NULL when none. Arguments live in `agent_tool_call_details`. |
-| `output_text`, `output_status`, `output_bytes` | The answer text, with the same statuses and limit as tool bodies. `not_applicable` when the request produced no output. A tool-only answer stores an empty string. |
+| `output_text`, `output_status`, `output_bytes` | The answer text uses the same limits as tool bodies. An interrupted stream with provisional visible text has status `incomplete` and the observed byte count. Its text is withheld, including with body capture enabled. `not_applicable` means the request produced no output. A tool-only answer stores an empty string with capture enabled. |
 | `body_captured_at` | As for tool call details. |
 
 `agent_model_attempts`:
@@ -507,7 +507,7 @@ channel. After durable terminal settlement, the same execution owner records
 the result in `agent_run_trace_coverage`. There are at most 256 outstanding
 receipts per turn. Call submission never waits for a receipt. The post-terminal
 task allows up to three seconds for outstanding receipts, then records
-uncertainty. This wait can retain resident capacity and is part of the drain
+uncertainty. The `unresolved` count includes pending, unobservable and delivery-unknown calls. This wait can retain resident capacity and is part of the drain
 cost. A failed receipt write does not change the Run result.
 
 | Delivery state | Meaning |
