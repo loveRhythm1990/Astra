@@ -1,4 +1,5 @@
-//! Retention window for tool call bodies in `agent_tool_call_details`.
+//! Retention window for trace bodies: tool call arguments and results, and
+//! model invocation output and error text.
 //!
 //! Bodies are cleared after the window; the execution facts and the terminal
 //! `agent_events` row stay until their session is deleted.
@@ -59,13 +60,24 @@ pub async fn run_tool_call_body_retention_once(
 ) -> Result<ToolCallBodyRetentionOutcome, sqlx::Error> {
     let mut outcome = ToolCallBodyRetentionOutcome::default();
     for _ in 0..max_batches {
-        let cleared = astra_services::storage::expire_agent_tool_call_detail_bodies(
+        // Each statement clears at most `batch_rows` rows of one table.
+        let tools = astra_services::storage::expire_agent_tool_call_detail_bodies(
             pool.get(),
             retention_days,
             batch_rows,
         )
         .await?;
-        outcome.rows_cleared = outcome.rows_cleared.saturating_add(cleared);
+        let models = astra_services::storage::expire_agent_model_call_bodies(
+            pool.get(),
+            retention_days,
+            batch_rows,
+        )
+        .await?;
+        let cleared = tools.max(models);
+        outcome.rows_cleared = outcome
+            .rows_cleared
+            .saturating_add(tools)
+            .saturating_add(models);
         if cleared < u64::from(batch_rows) {
             return Ok(outcome);
         }

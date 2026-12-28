@@ -6164,6 +6164,7 @@ async fn event_service_binds_session_event_reads_and_counts_to_owner_on_live_mat
         history_work_queue_reservation: None,
         ingestion_enqueued_at: None,
         tool_call_detail: None,
+        model_call_detail: None,
     });
     shutdown.signal();
     sender.shutdown();
